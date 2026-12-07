@@ -1,0 +1,322 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Any
+import uuid
+
+from fastapi import HTTPException, status
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.redis import RedisClient, RedisKeys
+from app.core.security import (
+    TokenError,
+    create_access_token,
+    create_refresh_token,
+    decode_token,
+    hash_password,
+    normalize_bd_phone,
+    verify_password,
+)
+from app.models import (
+    KycStatus,
+    ResponsibleGamingSetting,
+    User,
+    VipTierConfig,
+    VipTierName,
+    Wallet,
+)
+from app.schemas.auth import AuthResponse, LoginRequest, RegisterRequest, UserProfileResponse
+
+LOGIN_MAX_ATTEMPTS = 10
+LOGIN_WINDOW_SECONDS = 15 * 60
+
+
+def _rate_limit_key(identifier: str, client_ip: str) -> str:
+    return f"bn911:auth:rl:{identifier.strip().lower()}:{client_ip}"
+
+
+def _remaining_ttl_seconds(exp_claim: Any) -> int:
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    return max(1, int(exp_claim) - now_ts)
+
+
+async def build_user_profile(
+    db: AsyncSession,
+    user: User,
+) -> UserProfileResponse:
+    """Serialize User into frontend-aligned camelCase UserProfileResponse with VIP progress."""
+    tiers_result = await db.execute(
+        select(VipTierConfig).order_by(VipTierConfig.rank_order.asc())
+    )
+    tiers = list(tiers_result.scalars().all())
+
+    progress_percent = 0
+    if tiers:
+        current_idx = next(
+            (idx for idx, tier in enumerate(tiers) if tier.name == user.vip_tier),
+            0,
+        )
+        if current_idx >= len(tiers) - 1:
+            progress_percent = 100
+        else:
+            current_min = tiers[current_idx].min_wager_bdt
+            next_min = tiers[current_idx + 1].min_wager_bdt
+            span = next_min - current_min
+            if span > Decimal("0.00"):
+                earned = max(Decimal("0.00"), user.total_wagered_bdt - current_min)
+                ratio = min(Decimal("1"), earned / span)
+                progress_percent = int((ratio * Decimal("100")).quantize(Decimal("1")))
+
+    return UserProfileResponse(
+        id=str(user.id),
+        username=user.username,
+        display_name=user.display_name,
+        email=user.email,
+        phone=user.phone,
+        vip_tier=user.vip_tier,
+        vip_progress_percent=progress_percent,
+        totalWageredBDT=float(user.total_wagered_bdt),
+        kyc_status=user.kyc_status,
+        is_age_verified=user.is_age_verified,
+        joined_at=user.created_at,
+    )
+
+
+async def register_user(
+    db: AsyncSession,
+    payload: RegisterRequest,
+) -> AuthResponse:
+    """Atomically register a verified 18+ player with a BDT wallet and RG settings."""
+    if not payload.is_age_verified or not payload.accepted_terms:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="18+ age verification and terms acceptance are required.",
+        )
+
+    existing_username = await db.scalar(
+        select(User.id).where(func.lower(User.username) == payload.username.lower())
+    )
+    if existing_username is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Username is already registered.",
+        )
+
+    existing_email = await db.scalar(
+        select(User.id).where(func.lower(User.email) == payload.email.lower())
+    )
+    if existing_email is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email address is already registered.",
+        )
+
+    existing_phone = await db.scalar(
+        select(User.id).where(User.phone == payload.phone)
+    )
+    if existing_phone is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Mobile number is already registered.",
+        )
+
+    now = datetime.now(timezone.utc)
+    user_id = uuid.uuid4()
+
+    user = User(
+        id=user_id,
+        username=payload.username,
+        display_name=(payload.display_name or payload.username).strip(),
+        email=payload.email,
+        phone=payload.phone,
+        password_hash=hash_password(payload.password),
+        vip_tier=VipTierName.BRONZE,
+        total_wagered_bdt=Decimal("0.00"),
+        kyc_status=KycStatus.UNVERIFIED,
+        is_age_verified=True,
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    wallet = Wallet(
+        id=uuid.uuid4(),
+        user_id=user_id,
+        currency="BDT",
+        available_bdt=Decimal("0.00"),
+        bonus_bdt=Decimal("0.00"),
+        locked_bdt=Decimal("0.00"),
+        updated_at=now,
+    )
+    rg_settings = ResponsibleGamingSetting(
+        user_id=user_id,
+        daily_deposit_limit_bdt=None,
+        weekly_loss_limit_bdt=None,
+        daily_wager_limit_bdt=None,
+        pending_limit_changes=None,
+        session_reminder_minutes=60,
+        cooling_off_until=None,
+        self_excluded_until=None,
+        updated_at=now,
+    )
+
+    db.add_all([user, wallet, rg_settings])
+    await db.commit()
+    await db.refresh(user)
+
+    access_token, _, expires_in = create_access_token(str(user.id))
+    refresh_token, _, _ = create_refresh_token(str(user.id))
+    profile = await build_user_profile(db, user)
+
+    return AuthResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expires_in=expires_in,
+        user=profile,
+    )
+
+
+async def login_user(
+    db: AsyncSession,
+    redis: RedisClient,
+    payload: LoginRequest,
+    client_ip: str,
+) -> AuthResponse:
+    """Authenticate a player by username, email, or BD phone with Redis rate limiting."""
+    identifier = payload.identifier.strip()
+    rl_key = _rate_limit_key(identifier, client_ip)
+
+    rl_data = await redis.get_json(rl_key)
+    attempts = int(rl_data.get("attempts", 0)) if isinstance(rl_data, dict) else 0
+    if attempts >= LOGIN_MAX_ATTEMPTS:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed login attempts. Please try again in 15 minutes.",
+        )
+
+    user: User | None = None
+    if "@" in identifier:
+        user = await db.scalar(
+            select(User).where(func.lower(User.email) == identifier.lower())
+        )
+    else:
+        normalized_phone: str | None = None
+        try:
+            normalized_phone = normalize_bd_phone(identifier)
+        except ValueError:
+            normalized_phone = None
+
+        if normalized_phone is not None:
+            user = await db.scalar(select(User).where(User.phone == normalized_phone))
+
+        if user is None:
+            user = await db.scalar(
+                select(User).where(func.lower(User.username) == identifier.lower())
+            )
+
+    if user is None or not user.is_active or not verify_password(payload.password, user.password_hash):
+        await redis.set_json(
+            rl_key,
+            {"attempts": attempts + 1},
+            ttl_seconds=LOGIN_WINDOW_SECONDS,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials.",
+        )
+
+    await redis.delete(rl_key)
+
+    access_token, _, expires_in = create_access_token(str(user.id))
+    refresh_token, _, _ = create_refresh_token(str(user.id))
+    profile = await build_user_profile(db, user)
+
+    return AuthResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expires_in=expires_in,
+        user=profile,
+    )
+
+
+async def refresh_session(
+    db: AsyncSession,
+    redis: RedisClient,
+    refresh_token: str,
+) -> AuthResponse:
+    """Validate and rotate a refresh token, immediately revoking the previous jti."""
+    try:
+        payload = decode_token(refresh_token, expected_type="refresh")
+    except TokenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+        ) from exc
+
+    jti = str(payload["jti"])
+    revoked = await redis.get_json(RedisKeys.jwt_revoked(jti))
+    if revoked is not None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token has been revoked.",
+        )
+
+    try:
+        user_uuid = uuid.UUID(str(payload["sub"]))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token subject.",
+        ) from exc
+
+    user = await db.scalar(select(User).where(User.id == user_uuid))
+    if user is None or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account is inactive or unavailable.",
+        )
+
+    # Rotate: immediately revoke the consumed refresh token for its remaining lifetime
+    await redis.set_json(
+        RedisKeys.jwt_revoked(jti),
+        {"revoked": True, "reason": "rotated"},
+        ttl_seconds=_remaining_ttl_seconds(payload["exp"]),
+    )
+
+    new_access, _, expires_in = create_access_token(str(user.id))
+    new_refresh, _, _ = create_refresh_token(str(user.id))
+    profile = await build_user_profile(db, user)
+
+    return AuthResponse(
+        access_token=new_access,
+        refresh_token=new_refresh,
+        expires_in=expires_in,
+        user=profile,
+    )
+
+
+async def logout_session(
+    redis: RedisClient,
+    access_payload: dict[str, Any],
+    refresh_token: str | None = None,
+) -> None:
+    """Revoke the active access token (and optional refresh token) in Redis."""
+    access_jti = str(access_payload["jti"])
+    await redis.set_json(
+        RedisKeys.jwt_revoked(access_jti),
+        {"revoked": True, "reason": "logout"},
+        ttl_seconds=_remaining_ttl_seconds(access_payload["exp"]),
+    )
+
+    if refresh_token:
+        try:
+            refresh_payload = decode_token(refresh_token, expected_type="refresh")
+            refresh_jti = str(refresh_payload["jti"])
+            await redis.set_json(
+                RedisKeys.jwt_revoked(refresh_jti),
+                {"revoked": True, "reason": "logout"},
+                ttl_seconds=_remaining_ttl_seconds(refresh_payload["exp"]),
+            )
+        except TokenError:
+            pass
