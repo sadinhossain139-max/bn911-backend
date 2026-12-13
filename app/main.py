@@ -8,19 +8,22 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy import func, select
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.v1.router import api_v1_router
 from app.core.config import get_settings
-from app.core.database import check_database_health, dispose_database
+from app.core.database import AsyncSessionLocal, check_database_health, dispose_database
 from app.core.redis import redis_client
+from app.core.seed import seed_all
+from app.models import Game
 
 logger = logging.getLogger("bn911.backend")
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Initialize Redis & probe PostgreSQL gracefully on startup; dispose cleanly on shutdown."""
+    """Initialize Redis & probe PostgreSQL gracefully on startup; auto-seed empty DB cleanly."""
     settings = get_settings()
     redis_client.connect()
 
@@ -33,7 +36,21 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         redis_ok,
         redis_mode,
     )
-    if not db_ok and settings.app_env != "production":
+    if db_ok:
+        try:
+            async with AsyncSessionLocal() as session:
+                games_count = int(
+                    await session.scalar(select(func.count(Game.id))) or 0
+                )
+                if games_count == 0:
+                    seeded = await seed_all(session)
+                    logger.info("BN911 auto-seeded empty database: %s", seeded)
+        except Exception as exc:
+            logger.warning(
+                "Skipping startup auto-seed (schema may not be migrated yet): %s",
+                exc,
+            )
+    elif settings.app_env != "production":
         logger.warning("PostgreSQL unreachable during local startup: %s", db_err)
 
     try:

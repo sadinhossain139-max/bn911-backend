@@ -26,12 +26,13 @@ cp .env.example .env
 ```
 
 ### Step 2: Apply Schema in Supabase SQL Editor
-Open your Supabase project → **SQL Editor** → paste and execute [`sql/001_initial_schema.sql`](sql/001_initial_schema.sql). It is idempotent and creates all 13 enums, 12 tables, `BDT`-only `CHECK` constraints, indexes, and `updated_at` triggers.
+Open your Supabase project → **SQL Editor** → execute [`sql/001_initial_schema.sql`](sql/001_initial_schema.sql) and then [`sql/002_admin_cms_referral.sql`](sql/002_admin_cms_referral.sql). Both migrations are idempotent and create all enums, tables (including Admin Payment Channels, Site Notices, Hero Banners, and Referral tracking), `BDT`-only `CHECK` constraints, indexes, and `updated_at` triggers.
 
-### Step 3: Seed Catalog, VIP Tiers, Promotions & Crash History
+### Step 3: Seed Catalog, VIP Tiers, Promotions, Crash History & CMS Defaults
 ```bash
 python -m app.core.seed
 ```
+*(Note: On server startup, if the database is reachable and `games` has `0` rows, `app/main.py` automatically runs `seed_all()` once so fresh deployments never boot with an empty lobby.)*
 
 ### Step 4: Run Local API Server
 ```bash
@@ -65,5 +66,6 @@ pytest -v
 
 - **Supabase Pooler:** Use the Supabase Transaction Pooler URL (`port 6543` / `pooler.supabase.com`); `app/core/database.py` detects it automatically and disables `asyncpg` statement caching cleanly.
 - **Redis:** Set `REDIS_URL` to a managed Redis instance (Upstash / Redis Cloud / Memorystore). `APP_ENV=production` strictly rejects startup without `REDIS_URL` or with placeholder JWT secrets.
+- **Admin Bootstrap:** Set `ADMIN_BOOTSTRAP_EMAIL` to your owner account email so registering or signing in with that email automatically grants `is_admin=true` for `/api/v1/admin/*` management (bKash/Nagad channels, deposit/withdrawal approvals, notice board popups, and homepage banners).
 - **CORS:** Set `CORS_ORIGINS` and `FRONTEND_BASE_URL` to your deployed Next.js domain (e.g., `https://bn911.example.com`).
 - **Start Command:** `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}`

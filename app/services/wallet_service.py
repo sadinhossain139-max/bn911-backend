@@ -10,8 +10,13 @@ from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.core.redis import RedisClient, RedisKeys
 from app.models import (
+    Notification,
+    NotificationCategory,
+    PaymentChannel,
+    PaymentMethod,
     ResponsibleGamingSetting,
     Transaction,
     TransactionStatus,
@@ -87,6 +92,8 @@ def _serialize_transaction(tx: Transaction) -> TransactionResponse:
         amountBDT=float(_quantize_bdt(tx.amount_bdt)),
         status=tx.status,
         reference=tx.reference,
+        senderAccount=tx.sender_account,
+        externalTrxId=tx.external_trx_id,
         createdAt=created,
         note=tx.note,
     )
@@ -261,8 +268,8 @@ async def create_deposit(
 ) -> WalletMutationResponse:
     """
     Create a BDT deposit enforcing RG cooling-off, self-exclusion, and daily deposit limits.
-    Note: In sandbox/dev mode, deposits settle immediately as 'completed'. In live production,
-    MFS/payment-gateway webhooks transition deposits from 'pending' -> 'completed'.
+    When channelId or trxId is provided (or outside development), records a pending manual
+    bKash/Nagad deposit awaiting Admin verification (never self-credits available_bdt).
     """
     amount = _quantize_bdt(payload.amount_bdt)
     clean_key = idempotency_key.strip() if idempotency_key and idempotency_key.strip() else None
@@ -302,6 +309,116 @@ async def create_deposit(
                 ),
             )
 
+    effective_sender = payload.sender_account or payload.account_ref or ""
+    is_manual_flow = (
+        (payload.channel_id is not None)
+        or (payload.trx_id is not None)
+        or (get_settings().app_env != "development")
+    )
+
+    if is_manual_flow:
+        if not payload.trx_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Transaction ID (TrxID) is required for bKash/Nagad deposits.",
+            )
+
+        effective_method: PaymentMethod
+        note: str
+        if payload.channel_id is not None:
+            channel = await db.scalar(
+                select(PaymentChannel).where(PaymentChannel.id == payload.channel_id)
+            )
+            if channel is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Payment channel not found.",
+                )
+            if not channel.is_active:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Selected payment channel is currently inactive.",
+                )
+            if payload.method is not None and payload.method.value != channel.method:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Selected payment method does not match the payment channel.",
+                )
+            min_ch = _quantize_bdt(channel.min_deposit_bdt)
+            max_ch = _quantize_bdt(channel.max_deposit_bdt)
+            if amount < min_ch or amount > max_ch:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Deposit amount for {channel.label} must be between "
+                        f"৳{min_ch:,.2f} and ৳{max_ch:,.2f}."
+                    ),
+                )
+            effective_method = PaymentMethod(channel.method)
+            note = f"{channel.label} ({channel.account_number}) | TrxID: {payload.trx_id}"
+        else:
+            if payload.method is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Payment method is required.",
+                )
+            effective_method = payload.method
+            note = (
+                f"{effective_method.value.upper()} deposit ({effective_sender}) "
+                f"| TrxID: {payload.trx_id}"
+            )
+
+        dup_trx = await db.scalar(
+            select(Transaction.id).where(
+                Transaction.type == TransactionType.DEPOSIT,
+                Transaction.status != TransactionStatus.FAILED,
+                func.lower(Transaction.external_trx_id) == payload.trx_id.lower(),
+            )
+        )
+        if dup_trx is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This Transaction ID (TrxID) has already been submitted.",
+            )
+
+        wallet = await _lock_wallet(db, user_id)
+        now = _utc_now()
+        current_bal = _quantize_bdt(wallet.available_bdt)
+
+        tx = Transaction(
+            id=uuid.uuid4(),
+            user_id=user_id,
+            type=TransactionType.DEPOSIT,
+            method=effective_method,
+            amount_bdt=amount,
+            balance_before_bdt=current_bal,
+            balance_after_bdt=current_bal,
+            status=TransactionStatus.PENDING,
+            reference=_generate_reference("DEP"),
+            idempotency_key=clean_key,
+            sender_account=effective_sender,
+            external_trx_id=payload.trx_id,
+            note=note,
+            created_at=now,
+        )
+        db.add(tx)
+        await db.commit()
+        await db.refresh(wallet)
+        await db.refresh(tx)
+
+        balance_resp = await _sync_balance_cache(redis, wallet)
+        return WalletMutationResponse(
+            transaction=_serialize_transaction(tx),
+            balance=balance_resp,
+        )
+
+    # Development-only instant sandbox deposit when channelId and trxId are omitted
+    if payload.method is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Payment method is required.",
+        )
+
     wallet = await _lock_wallet(db, user_id)
     now = _utc_now()
     before = _quantize_bdt(wallet.available_bdt)
@@ -321,7 +438,8 @@ async def create_deposit(
         status=TransactionStatus.COMPLETED,
         reference=_generate_reference("DEP"),
         idempotency_key=clean_key,
-        note=f"{payload.method.value.upper()} deposit ({payload.account_ref})",
+        sender_account=effective_sender,
+        note=f"{payload.method.value.upper()} deposit ({effective_sender})",
         created_at=now,
     )
     db.add(tx)
@@ -379,10 +497,180 @@ async def create_withdraw(
         status=TransactionStatus.PENDING,
         reference=_generate_reference("WDR"),
         idempotency_key=clean_key,
+        sender_account=payload.account_ref,
         note=f"{payload.method.value.upper()} withdrawal to {payload.account_ref}",
         created_at=now,
     )
     db.add(tx)
+    await db.commit()
+    await db.refresh(wallet)
+    await db.refresh(tx)
+
+    balance_resp = await _sync_balance_cache(redis, wallet)
+    return WalletMutationResponse(
+        transaction=_serialize_transaction(tx),
+        balance=balance_resp,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Admin Deposit / Withdrawal Review Decisions
+# ---------------------------------------------------------------------------
+
+
+async def admin_approve_transaction(
+    db: AsyncSession,
+    redis: RedisClient,
+    tx_id: uuid.UUID,
+    admin_note: str | None = None,
+) -> WalletMutationResponse:
+    """Atomically approve a pending deposit (credit wallet) or pending withdrawal (finalize)."""
+    tx = await db.scalar(
+        select(Transaction).where(Transaction.id == tx_id).with_for_update()
+    )
+    if tx is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Transaction not found.",
+        )
+    if tx.type not in (TransactionType.DEPOSIT, TransactionType.WITHDRAW):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only deposit and withdrawal transactions can be approved.",
+        )
+    if tx.status != TransactionStatus.PENDING:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Transaction is already {tx.status.value}.",
+        )
+
+    wallet = await _lock_wallet(db, tx.user_id)
+    now = _utc_now()
+    amount = _quantize_bdt(tx.amount_bdt)
+    clean_note = admin_note.strip() if admin_note and admin_note.strip() else None
+
+    if tx.type == TransactionType.DEPOSIT:
+        before = _quantize_bdt(wallet.available_bdt)
+        after = _quantize_bdt(before + amount)
+        wallet.available_bdt = after
+        wallet.updated_at = now
+        tx.balance_before_bdt = before
+        tx.balance_after_bdt = after
+        tx.status = TransactionStatus.COMPLETED
+        if clean_note:
+            tx.note = f"{tx.note} | Admin: {clean_note}" if tx.note else f"Admin: {clean_note}"
+
+        notif = Notification(
+            id=uuid.uuid4(),
+            user_id=tx.user_id,
+            title="Deposit Approved",
+            message=(
+                f"Your ৳{amount:,.2f} deposit ({tx.reference}) has been approved "
+                "and added to your available balance."
+            ),
+            category=NotificationCategory.WALLET,
+            is_read=False,
+            created_at=now,
+        )
+    else:
+        tx.status = TransactionStatus.COMPLETED
+        if clean_note:
+            tx.note = f"{tx.note} | Admin: {clean_note}" if tx.note else f"Admin: {clean_note}"
+
+        notif = Notification(
+            id=uuid.uuid4(),
+            user_id=tx.user_id,
+            title="Withdrawal Completed",
+            message=f"Your ৳{amount:,.2f} withdrawal ({tx.reference}) has been processed.",
+            category=NotificationCategory.WALLET,
+            is_read=False,
+            created_at=now,
+        )
+
+    db.add(notif)
+    await db.commit()
+    await db.refresh(wallet)
+    await db.refresh(tx)
+
+    balance_resp = await _sync_balance_cache(redis, wallet)
+    return WalletMutationResponse(
+        transaction=_serialize_transaction(tx),
+        balance=balance_resp,
+    )
+
+
+async def admin_reject_transaction(
+    db: AsyncSession,
+    redis: RedisClient,
+    tx_id: uuid.UUID,
+    reason: str,
+) -> WalletMutationResponse:
+    """Reject a pending deposit or reject & atomically refund a pending withdrawal."""
+    clean_reason = reason.strip()
+    if not clean_reason:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Rejection reason is required.",
+        )
+
+    tx = await db.scalar(
+        select(Transaction).where(Transaction.id == tx_id).with_for_update()
+    )
+    if tx is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Transaction not found.",
+        )
+    if tx.type not in (TransactionType.DEPOSIT, TransactionType.WITHDRAW):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only deposit and withdrawal transactions can be rejected.",
+        )
+    if tx.status != TransactionStatus.PENDING:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Transaction is already {tx.status.value}.",
+        )
+
+    wallet = await _lock_wallet(db, tx.user_id)
+    now = _utc_now()
+    amount = _quantize_bdt(tx.amount_bdt)
+
+    tx.status = TransactionStatus.FAILED
+    tx.note = f"{tx.note} | Rejected: {clean_reason}" if tx.note else f"Rejected: {clean_reason}"
+
+    if tx.type == TransactionType.DEPOSIT:
+        notif = Notification(
+            id=uuid.uuid4(),
+            user_id=tx.user_id,
+            title="Deposit Rejected",
+            message=(
+                f"Your ৳{amount:,.2f} deposit ({tx.reference}) was rejected: {clean_reason}"
+            ),
+            category=NotificationCategory.WALLET,
+            is_read=False,
+            created_at=now,
+        )
+    else:
+        before = _quantize_bdt(wallet.available_bdt)
+        after = _quantize_bdt(before + amount)
+        wallet.available_bdt = after
+        wallet.updated_at = now
+
+        notif = Notification(
+            id=uuid.uuid4(),
+            user_id=tx.user_id,
+            title="Withdrawal Rejected & Refunded",
+            message=(
+                f"Your ৳{amount:,.2f} withdrawal ({tx.reference}) was rejected "
+                f"({clean_reason}) and refunded to your wallet."
+            ),
+            category=NotificationCategory.WALLET,
+            is_read=False,
+            created_at=now,
+        )
+
+    db.add(notif)
     await db.commit()
     await db.refresh(wallet)
     await db.refresh(tx)

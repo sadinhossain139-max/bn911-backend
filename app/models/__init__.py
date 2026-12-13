@@ -1,3 +1,4 @@
+from app.models.admin_cms import HeroBanner, PaymentChannel, SiteNotice
 from app.models.enums import (
     GameBadge,
     GameCategory,
@@ -30,13 +31,16 @@ __all__ = [
     "GameCategory",
     "GameSession",
     "GameSessionStatus",
+    "HeroBanner",
     "KycStatus",
     "Notification",
     "NotificationCategory",
+    "PaymentChannel",
     "PaymentMethod",
     "Promotion",
     "PromotionCategory",
     "ResponsibleGamingSetting",
+    "SiteNotice",
     "SupportTicket",
     "SupportTicketStatus",
     "Transaction",

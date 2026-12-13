@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,8 +15,11 @@ from app.models import (
     Game,
     GameBadge,
     GameCategory,
+    HeroBanner,
+    PaymentChannel,
     Promotion,
     PromotionCategory,
+    SiteNotice,
     VipTierConfig,
     VipTierName,
     Volatility,
@@ -296,27 +300,174 @@ def build_seed_crash_rounds() -> list[dict[str, Any]]:
     return rounds
 
 
-async def seed_database(session: AsyncSession) -> dict[str, int]:
-    """Idempotently inserts initial games, VIP tiers, promotions, and crash rounds."""
-    await session.execute(
-        pg_insert(Game).values(SEED_GAMES).on_conflict_do_nothing(index_elements=["slug"])
-    )
-    await session.execute(
-        pg_insert(VipTierConfig)
-        .values(SEED_VIP_TIERS)
-        .on_conflict_do_nothing(index_elements=["name"])
-    )
-    await session.execute(
-        pg_insert(Promotion)
-        .values(SEED_PROMOTIONS)
-        .on_conflict_do_nothing(index_elements=["slug"])
-    )
+SEED_PAYMENT_CHANNELS: list[dict[str, Any]] = [
+    {
+        "method": "bkash",
+        "label": "bKash Personal",
+        "account_number": "01700-000001",
+        "account_type": "personal",
+        "instruction_bn": "এই নম্বরে Send Money করে নিচে আপনার bKash নম্বর ও TrxID সাবমিট করুন।",
+        "min_deposit_bdt": Decimal("200.00"),
+        "max_deposit_bdt": Decimal("100000.00"),
+        "is_active": True,
+        "sort_order": 1,
+    },
+    {
+        "method": "nagad",
+        "label": "Nagad Personal",
+        "account_number": "01800-000002",
+        "account_type": "personal",
+        "instruction_bn": "এই নম্বরে Send Money করে নিচে আপনার Nagad নম্বর ও TrxID সাবমিট করুন।",
+        "min_deposit_bdt": Decimal("200.00"),
+        "max_deposit_bdt": Decimal("100000.00"),
+        "is_active": True,
+        "sort_order": 2,
+    },
+]
+
+SEED_SITE_NOTICES: list[dict[str, Any]] = [
+    {
+        "title": "BN911 প্ল্যাটফর্মে স্বাগতম — ১০০% ওয়েলকাম বোনাস!",
+        "body": (
+            "প্রথম ডিপোজিটে ৳২৫,০০০ পর্যন্ত ১০০% ওয়েলকাম ম্যাচ বোনাস (১৫x ওয়েজারিং) "
+            "এবং স্বচ্ছ BDT সিমলেস ওয়ালেট সুবিধা উপভোগ করুন।"
+        ),
+        "image_url": "/assets/banners/welcome-bonus.svg",
+        "badge": "জরুরি নোটিশ",
+        "cta_label": "বোনাস দেখুন",
+        "cta_href": "/promotions",
+        "is_active": True,
+        "sort_order": 1,
+    },
+    {
+        "title": "দ্রুত bKash ও Nagad ডিপোজিট নির্দেশনা",
+        "body": (
+            "ওয়ালেট পেজে প্রদর্শিত অফিসিয়াল bKash বা Nagad নম্বরে Send Money করার পর "
+            "আপনার প্রেরক নম্বর এবং সঠিক TrxID দিন। অ্যাডমিন যাচাইয়ের পর ব্যালেন্স যুক্ত হবে।"
+        ),
+        "image_url": None,
+        "badge": "পেমেন্ট",
+        "cta_label": "ডিপোজিট করুন",
+        "cta_href": "/wallet?tab=deposit",
+        "is_active": True,
+        "sort_order": 2,
+    },
+    {
+        "title": "রেফারেল ও VIP সারপ্রাইজ রিওয়ার্ড",
+        "body": (
+            "বন্ধুদের আমন্ত্রণ জানিয়ে আপনার রেফারেল প্রগ্রেস ট্র্যাক করুন এবং "
+            "Bronze থেকে Diamond VIP টায়ারে সাপ্তাহিক ১২% পর্যন্ত ক্যাশব্যাক আনলক করুন।"
+        ),
+        "image_url": "/assets/banners/vip-cashback.svg",
+        "badge": "বোনাস",
+        "cta_label": "VIP ক্লাব দেখুন",
+        "cta_href": "/vip",
+        "is_active": True,
+        "sort_order": 3,
+    },
+]
+
+SEED_HERO_BANNERS: list[dict[str, Any]] = [
+    {
+        "title": "১০০% ওয়েলকাম ডিপোজিট ম্যাচ ৳২৫,০০০ পর্যন্ত",
+        "subtitle": "স্লট ও ক্র্যাশ গেমে স্বচ্ছ ১৫x ওয়েজারিং — bKash ও Nagad-এ সহজ BDT ডিপোজিট।",
+        "image_url": "/assets/banners/welcome-bonus.svg",
+        "cta_href": "/promotions",
+        "is_active": True,
+        "sort_order": 1,
+    },
+    {
+        "title": "Aviator লাইভ ক্র্যাশ অ্যারেনা",
+        "subtitle": "রিয়েল-টাইম মাল্টিপ্লায়ার ও সার্ভার-ভেরিফাইড BDT সেটেলমেন্ট।",
+        "image_url": "/assets/banners/aviator-crash.svg",
+        "cta_href": "/crash",
+        "is_active": True,
+        "sort_order": 2,
+    },
+    {
+        "title": "BN911 VIP ক্লাব ও সাপ্তাহিক ক্যাশব্যাক",
+        "subtitle": "প্রতি সপ্তাহে ১২% পর্যন্ত ক্যাশব্যাক এবং অগ্রাধিকার উইথড্রয়াল সুবিধা।",
+        "image_url": "/assets/banners/vip-cashback.svg",
+        "cta_href": "/vip",
+        "is_active": True,
+        "sort_order": 3,
+    },
+]
+
+
+async def seed_all(session: AsyncSession) -> dict[str, int]:
+    """
+    Idempotently seed core catalog, VIP tiers, promotions, crash rounds,
+    and default admin-editable payment channels, notices, and hero banners.
+    """
+    bind = session.get_bind()
+    is_postgres = bind is not None and bind.dialect.name == "postgresql"
     crash_rounds = build_seed_crash_rounds()
-    await session.execute(
-        pg_insert(CrashRound)
-        .values(crash_rounds)
-        .on_conflict_do_nothing(index_elements=["round_number"])
-    )
+
+    if is_postgres:
+        await session.execute(
+            pg_insert(Game).values(SEED_GAMES).on_conflict_do_nothing(index_elements=["slug"])
+        )
+        await session.execute(
+            pg_insert(VipTierConfig)
+            .values(SEED_VIP_TIERS)
+            .on_conflict_do_nothing(index_elements=["name"])
+        )
+        await session.execute(
+            pg_insert(Promotion)
+            .values(SEED_PROMOTIONS)
+            .on_conflict_do_nothing(index_elements=["slug"])
+        )
+        await session.execute(
+            pg_insert(CrashRound)
+            .values(crash_rounds)
+            .on_conflict_do_nothing(index_elements=["round_number"])
+        )
+    else:
+        existing_game_slugs = set(
+            (await session.execute(select(Game.slug))).scalars().all()
+        )
+        for item in SEED_GAMES:
+            if item["slug"] not in existing_game_slugs:
+                session.add(Game(**item))
+
+        existing_tier_names = set(
+            (await session.execute(select(VipTierConfig.name))).scalars().all()
+        )
+        for item in SEED_VIP_TIERS:
+            if item["name"] not in existing_tier_names:
+                session.add(VipTierConfig(**item))
+
+        existing_promo_slugs = set(
+            (await session.execute(select(Promotion.slug))).scalars().all()
+        )
+        for item in SEED_PROMOTIONS:
+            if item["slug"] not in existing_promo_slugs:
+                session.add(Promotion(**item))
+
+        existing_rounds = set(
+            (await session.execute(select(CrashRound.round_number))).scalars().all()
+        )
+        for item in crash_rounds:
+            if item["round_number"] not in existing_rounds:
+                session.add(CrashRound(**item))
+
+    # Admin-managed CMS defaults: seed ONLY when table is completely empty
+    channels_count = int(await session.scalar(select(func.count(PaymentChannel.id))) or 0)
+    if channels_count == 0:
+        for ch in SEED_PAYMENT_CHANNELS:
+            session.add(PaymentChannel(**ch))
+
+    notices_count = int(await session.scalar(select(func.count(SiteNotice.id))) or 0)
+    if notices_count == 0:
+        for notice in SEED_SITE_NOTICES:
+            session.add(SiteNotice(**notice))
+
+    banners_count = int(await session.scalar(select(func.count(HeroBanner.id))) or 0)
+    if banners_count == 0:
+        for banner in SEED_HERO_BANNERS:
+            session.add(HeroBanner(**banner))
+
     await session.commit()
 
     return {
@@ -324,12 +475,18 @@ async def seed_database(session: AsyncSession) -> dict[str, int]:
         "vip_tiers": len(SEED_VIP_TIERS),
         "promotions": len(SEED_PROMOTIONS),
         "crash_rounds": len(crash_rounds),
+        "payment_channels": len(SEED_PAYMENT_CHANNELS) if channels_count == 0 else channels_count,
+        "site_notices": len(SEED_SITE_NOTICES) if notices_count == 0 else notices_count,
+        "hero_banners": len(SEED_HERO_BANNERS) if banners_count == 0 else banners_count,
     }
+
+
+seed_database = seed_all
 
 
 async def _main() -> None:
     async with AsyncSessionLocal() as session:
-        counts = await seed_database(session)
+        counts = await seed_all(session)
         print(f"BN911 seed complete (idempotent): {counts}")
 
 

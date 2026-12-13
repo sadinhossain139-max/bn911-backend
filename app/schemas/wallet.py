@@ -3,13 +3,18 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal
+import uuid
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
 from app.models.enums import PaymentMethod, TransactionStatus, TransactionType
 
 TWO_PLACES = Decimal("0.01")
+ALLOWED_PLAYER_PAYMENT_METHODS: tuple[PaymentMethod, ...] = (
+    PaymentMethod.BKASH,
+    PaymentMethod.NAGAD,
+)
 
 
 def _validate_bdt_decimal(
@@ -61,6 +66,8 @@ class TransactionResponse(BaseModel):
     amount_bdt: float = Field(alias="amountBDT")
     status: TransactionStatus
     reference: str
+    sender_account: str | None = Field(default=None, alias="senderAccount")
+    external_trx_id: str | None = Field(default=None, alias="externalTrxId")
     created_at: datetime = Field(alias="createdAt")
     note: str | None = None
 
@@ -87,8 +94,11 @@ class DepositRequest(BaseModel):
     )
 
     amount_bdt: Decimal = Field(alias="amountBDT")
-    method: PaymentMethod
-    account_ref: str = Field(alias="accountRef")
+    method: PaymentMethod | None = None
+    channel_id: uuid.UUID | None = Field(default=None, alias="channelId")
+    account_ref: str | None = Field(default=None, alias="accountRef")
+    sender_account: str | None = Field(default=None, alias="senderAccount")
+    trx_id: str | None = Field(default=None, alias="trxId")
 
     @field_validator("amount_bdt")
     @classmethod
@@ -100,13 +110,35 @@ class DepositRequest(BaseModel):
             label="Deposit amount",
         )
 
-    @field_validator("account_ref")
+    @field_validator("method")
     @classmethod
-    def _check_account_ref(cls, value: str) -> str:
-        trimmed = value.strip()
-        if len(trimmed) < 4 or len(trimmed) > 80:
-            raise ValueError("Account reference must be between 4 and 80 characters.")
-        return trimmed
+    def _check_method(cls, value: PaymentMethod | None) -> PaymentMethod | None:
+        if value is not None and value not in ALLOWED_PLAYER_PAYMENT_METHODS:
+            raise ValueError("Only bKash and Nagad are supported.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_sender_and_channel(self) -> "DepositRequest":
+        if self.method is None and self.channel_id is None:
+            raise ValueError("Either channelId or method (bkash/nagad) must be provided.")
+
+        resolved = (self.sender_account or self.account_ref or "").strip()
+        if len(resolved) < 4 or len(resolved) > 64:
+            raise ValueError(
+                "Sender account number must be between 4 and 64 characters."
+            )
+        self.sender_account = resolved
+        self.account_ref = resolved
+
+        if self.trx_id is not None:
+            cleaned_trx = self.trx_id.strip()
+            if len(cleaned_trx) < 4 or len(cleaned_trx) > 64:
+                raise ValueError(
+                    "Transaction ID (TrxID) must be between 4 and 64 characters."
+                )
+            self.trx_id = cleaned_trx
+
+        return self
 
 
 class WithdrawRequest(BaseModel):
@@ -128,6 +160,13 @@ class WithdrawRequest(BaseModel):
             max_value=Decimal("500000.00"),
             label="Withdrawal amount",
         )
+
+    @field_validator("method")
+    @classmethod
+    def _check_method(cls, value: PaymentMethod) -> PaymentMethod:
+        if value not in ALLOWED_PLAYER_PAYMENT_METHODS:
+            raise ValueError("Only bKash and Nagad are supported.")
+        return value
 
     @field_validator("account_ref")
     @classmethod

@@ -7,6 +7,7 @@ from app.api.deps import get_current_user, get_redis
 from app.core.database import get_db
 from app.core.redis import RedisClient
 from app.models import TransactionStatus, TransactionType, User
+from app.schemas.admin_cms import PaymentChannelResponse
 from app.schemas.wallet import (
     DepositRequest,
     PaginatedTransactionsResponse,
@@ -14,6 +15,7 @@ from app.schemas.wallet import (
     WalletMutationResponse,
     WithdrawRequest,
 )
+from app.services.admin_cms_service import list_active_payment_channels
 from app.services.wallet_service import (
     create_deposit,
     create_withdraw,
@@ -22,6 +24,17 @@ from app.services.wallet_service import (
 )
 
 router = APIRouter(prefix="/wallet", tags=["wallet"])
+
+
+@router.get(
+    "/payment-channels",
+    response_model=list[PaymentChannelResponse],
+    status_code=status.HTTP_200_OK,
+)
+async def read_active_payment_channels(
+    db: AsyncSession = Depends(get_db),
+) -> list[PaymentChannelResponse]:
+    return await list_active_payment_channels(db)
 
 
 @router.get(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
+import secrets
 from typing import Any
 import uuid
 
@@ -9,6 +10,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.core.redis import RedisClient, RedisKeys
 from app.core.security import (
     TokenError,
@@ -31,6 +33,7 @@ from app.schemas.auth import AuthResponse, LoginRequest, RegisterRequest, UserPr
 
 LOGIN_MAX_ATTEMPTS = 10
 LOGIN_WINDOW_SECONDS = 15 * 60
+_REFERRAL_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
 def _rate_limit_key(identifier: str, client_ip: str) -> str:
@@ -42,11 +45,36 @@ def _remaining_ttl_seconds(exp_claim: Any) -> int:
     return max(1, int(exp_claim) - now_ts)
 
 
+def _matches_admin_bootstrap(email: str) -> bool:
+    bootstrap = get_settings().admin_bootstrap_email
+    if not bootstrap:
+        return False
+    return email.strip().lower() == bootstrap.strip().lower()
+
+
+async def generate_unique_referral_code(db: AsyncSession) -> str:
+    """Generate a unique 8-character BNxxxxxx uppercase referral code."""
+    for _ in range(20):
+        suffix = "".join(secrets.choice(_REFERRAL_ALPHABET) for _ in range(6))
+        candidate = f"BN{suffix}"
+        exists = await db.scalar(
+            select(User.id).where(func.upper(User.referral_code) == candidate)
+        )
+        if exists is None:
+            return candidate
+    return f"BN{secrets.token_hex(3).upper()}"
+
+
 async def build_user_profile(
     db: AsyncSession,
     user: User,
 ) -> UserProfileResponse:
     """Serialize User into frontend-aligned camelCase UserProfileResponse with VIP progress."""
+    if not user.referral_code:
+        user.referral_code = await generate_unique_referral_code(db)
+        await db.commit()
+        await db.refresh(user)
+
     tiers_result = await db.execute(
         select(VipTierConfig).order_by(VipTierConfig.rank_order.asc())
     )
@@ -80,6 +108,8 @@ async def build_user_profile(
         totalWageredBDT=float(user.total_wagered_bdt),
         kyc_status=user.kyc_status,
         is_age_verified=user.is_age_verified,
+        is_admin=user.is_admin,
+        referral_code=user.referral_code,
         joined_at=user.created_at,
     )
 
@@ -122,8 +152,21 @@ async def register_user(
             detail="Mobile number is already registered.",
         )
 
+    referred_by_id: uuid.UUID | None = None
+    if payload.referral_code:
+        referrer_id = await db.scalar(
+            select(User.id).where(
+                func.upper(User.referral_code) == payload.referral_code.upper(),
+                User.is_active.is_(True),
+            )
+        )
+        if referrer_id is not None:
+            referred_by_id = referrer_id
+
     now = datetime.now(timezone.utc)
     user_id = uuid.uuid4()
+    new_referral_code = await generate_unique_referral_code(db)
+    grant_admin = _matches_admin_bootstrap(payload.email)
 
     user = User(
         id=user_id,
@@ -137,6 +180,9 @@ async def register_user(
         kyc_status=KycStatus.UNVERIFIED,
         is_age_verified=True,
         is_active=True,
+        is_admin=grant_admin,
+        referral_code=new_referral_code,
+        referred_by_user_id=referred_by_id,
         created_at=now,
         updated_at=now,
     )
@@ -227,6 +273,12 @@ async def login_user(
         )
 
     await redis.delete(rl_key)
+
+    if _matches_admin_bootstrap(user.email) and not user.is_admin:
+        user.is_admin = True
+        user.updated_at = datetime.now(timezone.utc)
+        await db.commit()
+        await db.refresh(user)
 
     access_token, _, expires_in = create_access_token(str(user.id))
     refresh_token, _, _ = create_refresh_token(str(user.id))

@@ -116,6 +116,10 @@ class Transaction(Base):
         String(128), nullable=True, index=True
     )
     game_slug: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    sender_account: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    external_trx_id: Mapped[str | None] = mapped_column(
+        String(120), nullable=True, index=True
+    )
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

@@ -229,7 +229,7 @@ async def test_5_withdraw_allowed_during_cooling_off_and_self_exclusion(
 
     wdr = await client.post(
         "/api/v1/wallet/withdraw",
-        json={"amountBDT": "1000", "method": "rocket", "accountRef": "01911223344"},
+        json={"amountBDT": "1000", "method": "nagad", "accountRef": "01911223344"},
         headers=headers,
     )
     assert wdr.status_code == 201

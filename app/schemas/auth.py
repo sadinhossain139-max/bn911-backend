@@ -33,6 +33,8 @@ class UserProfileResponse(BaseModel):
     total_wagered_bdt: float = Field(alias="totalWageredBDT")
     kyc_status: KycStatus
     is_age_verified: bool
+    is_admin: bool = False
+    referral_code: str
     joined_at: datetime
 
 
@@ -49,6 +51,21 @@ class RegisterRequest(BaseModel):
     password: str = Field(min_length=6, max_length=72)
     is_age_verified: bool
     accepted_terms: bool
+    referral_code: str | None = None
+
+    @field_validator("referral_code", mode="before")
+    @classmethod
+    def _clean_referral_code(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("Referral code must be a string.")
+        cleaned = value.strip().upper()
+        if not cleaned:
+            return None
+        if len(cleaned) > 16:
+            raise ValueError("Referral code must not exceed 16 characters.")
+        return cleaned
 
     @field_validator("username")
     @classmethod

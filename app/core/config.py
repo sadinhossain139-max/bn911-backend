@@ -49,6 +49,12 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:3000"
     frontend_base_url: str = "http://localhost:3000"
 
+    # Admin Bootstrap (optional owner email auto-granted is_admin=True)
+    admin_bootstrap_email: str | None = Field(
+        default=None,
+        description="Optional owner email automatically granted is_admin=True on register/login.",
+    )
+
     # SoftAggregator Seamless-Wallet Integration
     softaggregator_mode: Literal["sandbox", "live"] = "sandbox"
     softaggregator_base_url: str = "https://api.softaggregator.com/api/v1"
@@ -59,7 +65,7 @@ class Settings(BaseSettings):
     softaggregator_allowed_ips: str = ""
     softaggregator_require_hmac_header: bool = False
 
-    @field_validator("redis_url", mode="before")
+    @field_validator("redis_url", "admin_bootstrap_email", mode="before")
     @classmethod
     def _empty_str_to_none(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
