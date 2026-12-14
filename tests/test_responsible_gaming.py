@@ -237,6 +237,13 @@ async def test_7_self_exclusion_requires_confirm_closes_sessions_blocks_deposit_
 ) -> None:
     user_id, headers = await _register_and_auth(client)
 
+    pin_res = await client.post(
+        "/api/v1/profile/withdraw-password",
+        json={"newPassword": "123456", "confirmPassword": "123456"},
+        headers=headers,
+    )
+    assert pin_res.status_code == 200
+
     # Deposit cash before excluding so we can test withdrawal afterward
     dep = await client.post(
         "/api/v1/wallet/deposit",
@@ -300,7 +307,12 @@ async def test_7_self_exclusion_requires_confirm_closes_sessions_blocks_deposit_
     # Cash withdrawal still allowed (201)
     wdr = await client.post(
         "/api/v1/wallet/withdraw",
-        json={"amountBDT": "1000", "method": "nagad", "accountRef": "01855443322"},
+        json={
+            "amountBDT": "1000",
+            "method": "nagad",
+            "accountRef": "01855443322",
+            "withdrawPassword": "123456",
+        },
         headers=headers,
     )
     assert wdr.status_code == 201

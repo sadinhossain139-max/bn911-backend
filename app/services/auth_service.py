@@ -65,13 +65,31 @@ async def generate_unique_referral_code(db: AsyncSession) -> str:
     return f"BN{secrets.token_hex(3).upper()}"
 
 
+async def generate_unique_account_number(db: AsyncSession) -> str:
+    """Generate a unique 8-digit numeric account number starting with 911."""
+    for _ in range(30):
+        candidate = f"911{secrets.randbelow(90000) + 10000}"
+        exists = await db.scalar(
+            select(User.id).where(User.account_number == candidate)
+        )
+        if exists is None:
+            return candidate
+    return f"911{secrets.randbelow(90000) + 10000}"
+
+
 async def build_user_profile(
     db: AsyncSession,
     user: User,
 ) -> UserProfileResponse:
     """Serialize User into frontend-aligned camelCase UserProfileResponse with VIP progress."""
+    needs_commit = False
     if not user.referral_code:
         user.referral_code = await generate_unique_referral_code(db)
+        needs_commit = True
+    if not user.account_number:
+        user.account_number = await generate_unique_account_number(db)
+        needs_commit = True
+    if needs_commit:
         await db.commit()
         await db.refresh(user)
 
@@ -110,6 +128,8 @@ async def build_user_profile(
         is_age_verified=user.is_age_verified,
         is_admin=user.is_admin,
         referral_code=user.referral_code,
+        account_number=user.account_number,
+        has_withdraw_password=bool(user.withdraw_password_hash),
         joined_at=user.created_at,
     )
 
@@ -166,6 +186,7 @@ async def register_user(
     now = datetime.now(timezone.utc)
     user_id = uuid.uuid4()
     new_referral_code = await generate_unique_referral_code(db)
+    new_account_number = await generate_unique_account_number(db)
     grant_admin = _matches_admin_bootstrap(payload.email)
 
     user = User(
@@ -183,6 +204,8 @@ async def register_user(
         is_admin=grant_admin,
         referral_code=new_referral_code,
         referred_by_user_id=referred_by_id,
+        account_number=new_account_number,
+        withdraw_password_hash=None,
         created_at=now,
         updated_at=now,
     )

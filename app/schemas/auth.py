@@ -35,6 +35,8 @@ class UserProfileResponse(BaseModel):
     is_age_verified: bool
     is_admin: bool = False
     referral_code: str
+    account_number: str
+    has_withdraw_password: bool = False
     joined_at: datetime
 
 

@@ -150,6 +150,7 @@ class WithdrawRequest(BaseModel):
     amount_bdt: Decimal = Field(alias="amountBDT")
     method: PaymentMethod
     account_ref: str = Field(alias="accountRef")
+    withdraw_password: str | None = Field(default=None, alias="withdrawPassword")
 
     @field_validator("amount_bdt")
     @classmethod

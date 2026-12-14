@@ -388,6 +388,14 @@ async def test_3_manual_pending_deposit_and_admin_approve_reject_flows(
     assert rejected_dep.json()["transaction"]["status"] == "failed"
     assert rejected_dep.json()["balance"]["availableBDT"] == 3500.0
 
+    # Player sets withdrawal password prior to withdrawals
+    pin_res = await client.post(
+        "/api/v1/profile/withdraw-password",
+        json={"newPassword": "123456", "confirmPassword": "123456"},
+        headers=player_headers,
+    )
+    assert pin_res.status_code == 200
+
     # Withdrawal rejects unsupported methods (rocket/crypto)
     bad_wdr = await client.post(
         "/api/v1/wallet/withdraw",
@@ -399,7 +407,12 @@ async def test_3_manual_pending_deposit_and_admin_approve_reject_flows(
     # Player submits withdrawal 1 -> admin rejects -> balance refunded & Redis updated
     wdr1 = await client.post(
         "/api/v1/wallet/withdraw",
-        json={"amountBDT": "1200.00", "method": "nagad", "accountRef": "01820000002"},
+        json={
+            "amountBDT": "1200.00",
+            "method": "nagad",
+            "accountRef": "01820000002",
+            "withdrawPassword": "123456",
+        },
         headers=player_headers,
     )
     assert wdr1.status_code == 201
@@ -421,7 +434,12 @@ async def test_3_manual_pending_deposit_and_admin_approve_reject_flows(
     # Player submits withdrawal 2 -> admin approves -> finalized completed without double debit
     wdr2 = await client.post(
         "/api/v1/wallet/withdraw",
-        json={"amountBDT": "1000.00", "method": "bkash", "accountRef": "01720000002"},
+        json={
+            "amountBDT": "1000.00",
+            "method": "bkash",
+            "accountRef": "01720000002",
+            "withdrawPassword": "123456",
+        },
         headers=player_headers,
     )
     assert wdr2.status_code == 201

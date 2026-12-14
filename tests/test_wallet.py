@@ -169,6 +169,13 @@ async def test_4_withdraw_deducts_available_rejects_shortfall_and_never_uses_bon
 ) -> None:
     user_id, headers = await _register_and_auth(client)
 
+    pin_res = await client.post(
+        "/api/v1/profile/withdraw-password",
+        json={"newPassword": "123456", "confirmPassword": "123456"},
+        headers=headers,
+    )
+    assert pin_res.status_code == 200
+
     dep = await client.post(
         "/api/v1/wallet/deposit",
         json={"amountBDT": "1000", "method": "bkash", "accountRef": "01711223344"},
@@ -185,14 +192,25 @@ async def test_4_withdraw_deducts_available_rejects_shortfall_and_never_uses_bon
 
     too_much = await client.post(
         "/api/v1/wallet/withdraw",
-        json={"amountBDT": "1500", "method": "nagad", "accountRef": "01811223344"},
+        json={
+            "amountBDT": "1500",
+            "method": "nagad",
+            "accountRef": "01811223344",
+            "withdrawPassword": "123456",
+        },
         headers=headers,
     )
     assert too_much.status_code == 400
+    assert "insufficient" in too_much.json()["error"]["message"].lower()
 
     ok_wdr = await client.post(
         "/api/v1/wallet/withdraw",
-        json={"amountBDT": "600", "method": "nagad", "accountRef": "01811223344"},
+        json={
+            "amountBDT": "600",
+            "method": "nagad",
+            "accountRef": "01811223344",
+            "withdrawPassword": "123456",
+        },
         headers=headers,
     )
     assert ok_wdr.status_code == 201
@@ -209,6 +227,13 @@ async def test_5_withdraw_allowed_during_cooling_off_and_self_exclusion(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     user_id, headers = await _register_and_auth(client)
+
+    pin_res = await client.post(
+        "/api/v1/profile/withdraw-password",
+        json={"newPassword": "123456", "confirmPassword": "123456"},
+        headers=headers,
+    )
+    assert pin_res.status_code == 200
 
     await client.post(
         "/api/v1/wallet/deposit",
@@ -229,7 +254,12 @@ async def test_5_withdraw_allowed_during_cooling_off_and_self_exclusion(
 
     wdr = await client.post(
         "/api/v1/wallet/withdraw",
-        json={"amountBDT": "1000", "method": "nagad", "accountRef": "01911223344"},
+        json={
+            "amountBDT": "1000",
+            "method": "nagad",
+            "accountRef": "01911223344",
+            "withdrawPassword": "123456",
+        },
         headers=headers,
     )
     assert wdr.status_code == 201
@@ -240,6 +270,13 @@ async def test_5_withdraw_allowed_during_cooling_off_and_self_exclusion(
 async def test_6_transactions_filter_and_pagination(client: AsyncClient) -> None:
     _, headers = await _register_and_auth(client)
 
+    pin_res = await client.post(
+        "/api/v1/profile/withdraw-password",
+        json={"newPassword": "123456", "confirmPassword": "123456"},
+        headers=headers,
+    )
+    assert pin_res.status_code == 200
+
     for idx in range(3):
         await client.post(
             "/api/v1/wallet/deposit",
@@ -248,7 +285,12 @@ async def test_6_transactions_filter_and_pagination(client: AsyncClient) -> None
         )
     await client.post(
         "/api/v1/wallet/withdraw",
-        json={"amountBDT": "500", "method": "nagad", "accountRef": "01811223344"},
+        json={
+            "amountBDT": "500",
+            "method": "nagad",
+            "accountRef": "01811223344",
+            "withdrawPassword": "123456",
+        },
         headers=headers,
     )
 

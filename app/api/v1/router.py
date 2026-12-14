@@ -11,6 +11,7 @@ from app.api.v1.games import router as games_router
 from app.api.v1.kyc import router as kyc_router
 from app.api.v1.lobby import router as lobby_router
 from app.api.v1.notifications import router as notifications_router
+from app.api.v1.profile import router as profile_router
 from app.api.v1.promotions import router as promotions_router
 from app.api.v1.referral import router as referral_router
 from app.api.v1.responsible_gaming import router as rg_router
@@ -22,6 +23,7 @@ from app.api.v1.wallet import router as wallet_router
 api_v1_router = APIRouter()
 api_v1_router.include_router(auth_router)
 api_v1_router.include_router(wallet_router)
+api_v1_router.include_router(profile_router)
 api_v1_router.include_router(rg_router)
 api_v1_router.include_router(sessions_router)
 api_v1_router.include_router(games_router)

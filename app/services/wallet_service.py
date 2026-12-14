@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.redis import RedisClient, RedisKeys
+from app.core.security import verify_password
 from app.models import (
     Notification,
     NotificationCategory,
@@ -474,6 +475,24 @@ async def create_withdraw(
         return WalletMutationResponse(
             transaction=_serialize_transaction(existing),
             balance=balance,
+        )
+
+    user = await db.scalar(select(User).where(User.id == user_id))
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Player not found.",
+        )
+    if not user.withdraw_password_hash:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="WITHDRAW_PASSWORD_NOT_SET: Please set your withdrawal password first.",
+        )
+    provided_pw = payload.withdraw_password.strip() if payload.withdraw_password else ""
+    if not provided_pw or not verify_password(provided_pw, user.withdraw_password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Incorrect withdrawal password.",
         )
 
     wallet = await _lock_wallet(db, user_id)
