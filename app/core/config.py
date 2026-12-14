@@ -16,10 +16,14 @@ class Settings(BaseSettings):
     )
 
     # Application
-    app_env: Literal["development", "staging", "production"] = "development"
+    app_env: Literal["development", "test", "staging", "production"] = "development"
     app_name: str = "BN911 Backend API"
     app_debug: bool = False
     currency: Literal["BDT"] = "BDT"
+    captcha_enabled: bool = Field(
+        default=True,
+        description="Require Redis-backed robot verification CAPTCHA on player registration (always enforced in production).",
+    )
 
     # PostgreSQL (Supabase compatible asyncpg URL)
     database_url: str = Field(
@@ -49,10 +53,14 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:3000"
     frontend_base_url: str = "http://localhost:3000"
 
-    # Admin Bootstrap (optional owner email auto-granted is_admin=True)
+    # Admin Bootstrap (optional owner email/phone auto-granted is_admin=True)
     admin_bootstrap_email: str | None = Field(
         default=None,
         description="Optional owner email automatically granted is_admin=True on register/login.",
+    )
+    admin_bootstrap_phone: str | None = Field(
+        default=None,
+        description="Optional owner BD phone number automatically granted is_admin=True on register/login.",
     )
 
     # SoftAggregator Seamless-Wallet Integration
@@ -65,7 +73,7 @@ class Settings(BaseSettings):
     softaggregator_allowed_ips: str = ""
     softaggregator_require_hmac_header: bool = False
 
-    @field_validator("redis_url", "admin_bootstrap_email", mode="before")
+    @field_validator("redis_url", "admin_bootstrap_email", "admin_bootstrap_phone", mode="before")
     @classmethod
     def _empty_str_to_none(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():

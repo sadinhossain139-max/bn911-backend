@@ -327,7 +327,7 @@ class AdminUserResponse(BaseModel):
     id: str
     username: str
     display_name: str = Field(alias="displayName")
-    email: str
+    email: str | None = None
     phone: str
     vip_tier: VipTierName = Field(alias="vipTier")
     kyc_status: KycStatus = Field(alias="kycStatus")

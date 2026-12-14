@@ -70,7 +70,7 @@ class SoftAggregatorClient:
         self,
         *,
         username: str,
-        email: str,
+        email: str | None = None,
         phone: str,
         currency: str = "BDT",
     ) -> dict[str, Any]:
@@ -80,7 +80,7 @@ class SoftAggregatorClient:
             "createPlayer",
             {
                 "username": username,
-                "email": email,
+                "email": email or "",
                 "phone": phone,
                 "currency": currency,
             },

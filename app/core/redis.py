@@ -3,6 +3,7 @@ import time
 from typing import Any
 
 from redis.asyncio import Redis
+from redis.exceptions import ResponseError
 
 from app.core.config import get_settings
 
@@ -27,6 +28,10 @@ class RedisKeys:
     def jwt_revoked(jti: str) -> str:
         return f"bn911:jwt:revoked:{jti}"
 
+    @staticmethod
+    def captcha(captcha_id: str) -> str:
+        return f"bn911:captcha:{captcha_id}"
+
 
 class _InMemoryRedisFallback:
     """
@@ -48,6 +53,11 @@ class _InMemoryRedisFallback:
     async def get(self, key: str) -> str | None:
         self._purge_if_expired(key)
         item = self._store.get(key)
+        return item[0] if item is not None else None
+
+    async def getdel(self, key: str) -> str | None:
+        self._purge_if_expired(key)
+        item = self._store.pop(key, None)
         return item[0] if item is not None else None
 
     async def set(self, key: str, value: str, ex: int | None = None) -> bool:
@@ -116,6 +126,29 @@ class RedisClient:
             self.connect()
         assert self._client is not None
         return self._client
+
+    async def get_str(self, key: str) -> str | None:
+        client = self._ensure_client()
+        raw = await client.get(key)
+        return str(raw) if raw is not None else None
+
+    async def set_str(
+        self, key: str, value: str, ttl_seconds: int | None = None
+    ) -> bool:
+        client = self._ensure_client()
+        result = await client.set(key, value, ex=ttl_seconds)
+        return bool(result)
+
+    async def get_and_delete_str(self, key: str) -> str | None:
+        client = self._ensure_client()
+        try:
+            raw = await client.getdel(key)
+            return str(raw) if raw is not None else None
+        except (AttributeError, ResponseError):
+            raw = await client.get(key)
+            if raw is not None:
+                await client.delete(key)
+            return str(raw) if raw is not None else None
 
     async def get_json(self, key: str) -> Any | None:
         client = self._ensure_client()

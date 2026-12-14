@@ -1,19 +1,31 @@
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
 
 from httpx import ASGITransport, AsyncClient
+import pytest
 import pytest_asyncio
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 
 from app.api.deps import get_redis
+from app.core.config import get_settings
 from app.core.database import Base, get_db
 from app.core.redis import RedisClient
 from app.core.seed import SEED_VIP_TIERS
 from app.main import app
 from app.models import VipTierConfig
+
+
+@pytest.fixture(autouse=True)
+def _configure_test_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("CAPTCHA_ENABLED", "false")
+    get_settings.cache_clear()
+    try:
+        yield
+    finally:
+        get_settings.cache_clear()
 
 
 # Adapt PostgreSQL-specific column DDL for offline SQLite test engine

@@ -7,7 +7,7 @@ from typing import Any
 import uuid
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -30,6 +30,10 @@ from app.models import (
     Wallet,
 )
 from app.schemas.auth import AuthResponse, LoginRequest, RegisterRequest, UserProfileResponse
+from app.services.captcha_service import (
+    CAPTCHA_ERROR_MESSAGE_BN,
+    verify_and_consume_captcha,
+)
 
 LOGIN_MAX_ATTEMPTS = 10
 LOGIN_WINDOW_SECONDS = 15 * 60
@@ -45,11 +49,30 @@ def _remaining_ttl_seconds(exp_claim: Any) -> int:
     return max(1, int(exp_claim) - now_ts)
 
 
-def _matches_admin_bootstrap(email: str) -> bool:
-    bootstrap = get_settings().admin_bootstrap_email
-    if not bootstrap:
-        return False
-    return email.strip().lower() == bootstrap.strip().lower()
+def _matches_admin_bootstrap(
+    email: str | None = None,
+    phone: str | None = None,
+) -> bool:
+    settings = get_settings()
+    bootstrap_email = settings.admin_bootstrap_email
+    if bootstrap_email and email:
+        if email.strip().lower() == bootstrap_email.strip().lower():
+            return True
+
+    bootstrap_phone = settings.admin_bootstrap_phone
+    if bootstrap_phone and phone:
+        try:
+            normalized_bootstrap = normalize_bd_phone(bootstrap_phone)
+        except ValueError:
+            normalized_bootstrap = bootstrap_phone.strip()
+        try:
+            normalized_user_phone = normalize_bd_phone(phone)
+        except ValueError:
+            normalized_user_phone = phone.strip()
+        if normalized_user_phone == normalized_bootstrap:
+            return True
+
+    return False
 
 
 async def generate_unique_referral_code(db: AsyncSession) -> str:
@@ -65,16 +88,49 @@ async def generate_unique_referral_code(db: AsyncSession) -> str:
     return f"BN{secrets.token_hex(3).upper()}"
 
 
-async def generate_unique_account_number(db: AsyncSession) -> str:
+async def generate_unique_account_number(
+    db: AsyncSession,
+    *,
+    ensure_bn_username_free: bool = False,
+) -> str:
     """Generate a unique 8-digit numeric account number starting with 911."""
-    for _ in range(30):
+    for _ in range(50):
         candidate = f"911{secrets.randbelow(90000) + 10000}"
-        exists = await db.scalar(
-            select(User.id).where(User.account_number == candidate)
-        )
+        if ensure_bn_username_free:
+            exists = await db.scalar(
+                select(User.id).where(
+                    or_(
+                        User.account_number == candidate,
+                        func.lower(User.username) == f"bn{candidate}",
+                    )
+                )
+            )
+        else:
+            exists = await db.scalar(
+                select(User.id).where(User.account_number == candidate)
+            )
         if exists is None:
             return candidate
-    return f"911{secrets.randbelow(90000) + 10000}"
+
+    for _ in range(20):
+        candidate = f"911{secrets.randbelow(900000) + 100000}"
+        if ensure_bn_username_free:
+            exists = await db.scalar(
+                select(User.id).where(
+                    or_(
+                        User.account_number == candidate,
+                        func.lower(User.username) == f"bn{candidate}",
+                    )
+                )
+            )
+        else:
+            exists = await db.scalar(
+                select(User.id).where(User.account_number == candidate)
+            )
+        if exists is None:
+            return candidate
+
+    return f"911{secrets.randbelow(900000) + 100000}"
 
 
 async def build_user_profile(
@@ -136,40 +192,81 @@ async def build_user_profile(
 
 async def register_user(
     db: AsyncSession,
+    redis: RedisClient,
     payload: RegisterRequest,
 ) -> AuthResponse:
     """Atomically register a verified 18+ player with a BDT wallet and RG settings."""
-    if not payload.is_age_verified or not payload.accepted_terms:
+    if (
+        not payload.is_adult_confirmed
+        or payload.is_age_verified is False
+        or not payload.accepted_terms
+    ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="18+ age verification and terms acceptance are required.",
         )
 
-    existing_username = await db.scalar(
-        select(User.id).where(func.lower(User.username) == payload.username.lower())
+    settings = get_settings()
+    captcha_required = (
+        settings.app_env == "production"
+        or (settings.captcha_enabled and settings.app_env != "test")
     )
-    if existing_username is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Username is already registered.",
-        )
-
-    existing_email = await db.scalar(
-        select(User.id).where(func.lower(User.email) == payload.email.lower())
+    captcha_submitted = (
+        payload.captcha_id is not None or payload.captcha_answer is not None
     )
-    if existing_email is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Email address is already registered.",
+    if captcha_required or captcha_submitted:
+        captcha_ok = await verify_and_consume_captcha(
+            redis,
+            payload.captcha_id,
+            payload.captcha_answer,
         )
+        if not captcha_ok:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=CAPTCHA_ERROR_MESSAGE_BN,
+            )
 
+    local_phone = f"0{payload.phone[4:]}"
     existing_phone = await db.scalar(
-        select(User.id).where(User.phone == payload.phone)
+        select(User.id).where(User.phone.in_([payload.phone, local_phone]))
     )
     if existing_phone is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Mobile number is already registered.",
+        )
+
+    if payload.email is not None:
+        existing_email = await db.scalar(
+            select(User.id).where(func.lower(User.email) == payload.email.lower())
+        )
+        if existing_email is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Email address is already registered.",
+            )
+
+    if payload.username is not None:
+        existing_username = await db.scalar(
+            select(User.id).where(func.lower(User.username) == payload.username.lower())
+        )
+        if existing_username is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Username is already registered.",
+            )
+        new_account_number = await generate_unique_account_number(db)
+        effective_username = payload.username
+        effective_display_name = (payload.display_name or effective_username).strip()
+    else:
+        new_account_number = await generate_unique_account_number(
+            db, ensure_bn_username_free=True
+        )
+        effective_username = f"BN{new_account_number}"
+        effective_display_name = (
+            payload.display_name.strip()
+            if payload.display_name
+            else f"Player {new_account_number[-4:]}"
         )
 
     referred_by_id: uuid.UUID | None = None
@@ -186,13 +283,12 @@ async def register_user(
     now = datetime.now(timezone.utc)
     user_id = uuid.uuid4()
     new_referral_code = await generate_unique_referral_code(db)
-    new_account_number = await generate_unique_account_number(db)
-    grant_admin = _matches_admin_bootstrap(payload.email)
+    grant_admin = _matches_admin_bootstrap(email=payload.email, phone=payload.phone)
 
     user = User(
         id=user_id,
-        username=payload.username,
-        display_name=(payload.display_name or payload.username).strip(),
+        username=effective_username,
+        display_name=effective_display_name,
         email=payload.email,
         phone=payload.phone,
         password_hash=hash_password(payload.password),
@@ -252,9 +348,17 @@ async def login_user(
     payload: LoginRequest,
     client_ip: str,
 ) -> AuthResponse:
-    """Authenticate a player by username, email, or BD phone with Redis rate limiting."""
+    """Authenticate a player by BD phone, account number, username, or email with Redis rate limiting."""
     identifier = payload.identifier.strip()
-    rl_key = _rate_limit_key(identifier, client_ip)
+    normalized_phone: str | None = None
+    if "@" not in identifier:
+        try:
+            normalized_phone = normalize_bd_phone(identifier)
+        except ValueError:
+            normalized_phone = None
+
+    rl_identifier = normalized_phone if normalized_phone is not None else identifier
+    rl_key = _rate_limit_key(rl_identifier, client_ip)
 
     rl_data = await redis.get_json(rl_key)
     attempts = int(rl_data.get("attempts", 0)) if isinstance(rl_data, dict) else 0
@@ -270,14 +374,16 @@ async def login_user(
             select(User).where(func.lower(User.email) == identifier.lower())
         )
     else:
-        normalized_phone: str | None = None
-        try:
-            normalized_phone = normalize_bd_phone(identifier)
-        except ValueError:
-            normalized_phone = None
-
         if normalized_phone is not None:
-            user = await db.scalar(select(User).where(User.phone == normalized_phone))
+            local_phone = f"0{normalized_phone[4:]}"
+            user = await db.scalar(
+                select(User).where(User.phone.in_([normalized_phone, local_phone]))
+            )
+
+        if user is None:
+            user = await db.scalar(
+                select(User).where(User.account_number == identifier)
+            )
 
         if user is None:
             user = await db.scalar(
@@ -297,7 +403,7 @@ async def login_user(
 
     await redis.delete(rl_key)
 
-    if _matches_admin_bootstrap(user.email) and not user.is_admin:
+    if _matches_admin_bootstrap(email=user.email, phone=user.phone) and not user.is_admin:
         user.is_admin = True
         user.updated_at = datetime.now(timezone.utc)
         await db.commit()

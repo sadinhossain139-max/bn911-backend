@@ -48,7 +48,7 @@ async def update_my_profile(
     payload: UpdateProfileRequest,
 ) -> UserProfileResponse:
     """Update authenticated player's displayName and/or unique email."""
-    if payload.email is not None and payload.email.lower() != user.email.lower():
+    if payload.email is not None and payload.email.lower() != (user.email or "").lower():
         existing_email = await db.scalar(
             select(User.id).where(
                 func.lower(User.email) == payload.email.lower(),

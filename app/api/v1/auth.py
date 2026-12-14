@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_token_payload, get_current_user, get_redis
@@ -11,6 +11,7 @@ from app.core.redis import RedisClient
 from app.models import User
 from app.schemas.auth import (
     AuthResponse,
+    CaptchaResponse,
     LoginRequest,
     LogoutRequest,
     RefreshRequest,
@@ -24,8 +25,22 @@ from app.services.auth_service import (
     refresh_session,
     register_user,
 )
+from app.services.captcha_service import create_captcha_challenge
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+
+@router.get(
+    "/captcha",
+    response_model=CaptchaResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def get_captcha(
+    response: Response,
+    redis: RedisClient = Depends(get_redis),
+) -> CaptchaResponse:
+    response.headers["Cache-Control"] = "no-store"
+    return await create_captcha_challenge(redis)
 
 
 @router.post(
@@ -36,8 +51,9 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 async def register(
     payload: RegisterRequest,
     db: AsyncSession = Depends(get_db),
+    redis: RedisClient = Depends(get_redis),
 ) -> AuthResponse:
-    return await register_user(db, payload)
+    return await register_user(db, redis, payload)
 
 
 @router.post("/login", response_model=AuthResponse, status_code=status.HTTP_200_OK)

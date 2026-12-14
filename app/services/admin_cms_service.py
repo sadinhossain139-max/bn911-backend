@@ -592,8 +592,9 @@ async def list_admin_users(
         conditions.append(
             or_(
                 func.lower(User.username).like(pattern),
-                func.lower(User.email).like(pattern),
+                func.lower(func.coalesce(User.email, "")).like(pattern),
                 func.lower(User.phone).like(pattern),
+                func.lower(func.coalesce(User.account_number, "")).like(pattern),
                 func.lower(func.coalesce(User.referral_code, "")).like(pattern),
             )
         )

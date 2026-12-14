@@ -4,7 +4,7 @@ from datetime import datetime
 import re
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
 from app.core.security import normalize_bd_phone
@@ -12,6 +12,19 @@ from app.models.enums import KycStatus, VipTierName
 
 _USERNAME_RE = re.compile(r"^[a-zA-Z0-9_]{3,20}$")
 _EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+
+
+class CaptchaResponse(BaseModel):
+    """Server-generated SVG CAPTCHA challenge payload."""
+
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        populate_by_name=True,
+    )
+
+    captcha_id: str
+    image_data_url: str
+    expires_in_seconds: int = 300
 
 
 class UserProfileResponse(BaseModel):
@@ -26,7 +39,7 @@ class UserProfileResponse(BaseModel):
     id: str
     username: str
     display_name: str
-    email: str
+    email: str | None = None
     phone: str
     vip_tier: VipTierName
     vip_progress_percent: int = Field(ge=0, le=100)
@@ -46,14 +59,26 @@ class RegisterRequest(BaseModel):
         populate_by_name=True,
     )
 
-    username: str
-    display_name: str | None = None
-    email: str
     phone: str
     password: str = Field(min_length=6, max_length=72)
-    is_age_verified: bool
-    accepted_terms: bool
+    confirm_password: str | None = None
+    is_adult_confirmed: bool = True
+    is_age_verified: bool | None = None
+    accepted_terms: bool = True
+    captcha_id: str | None = None
+    captcha_answer: str | None = None
+
+    username: str | None = None
+    display_name: str | None = None
+    email: str | None = None
     referral_code: str | None = None
+
+    @field_validator("username", "email", "display_name", mode="before")
+    @classmethod
+    def _empty_optional_str_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @field_validator("referral_code", mode="before")
     @classmethod
@@ -71,7 +96,9 @@ class RegisterRequest(BaseModel):
 
     @field_validator("username")
     @classmethod
-    def _validate_username(cls, value: str) -> str:
+    def _validate_username(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         trimmed = value.strip()
         if not _USERNAME_RE.match(trimmed):
             raise ValueError(
@@ -79,9 +106,21 @@ class RegisterRequest(BaseModel):
             )
         return trimmed
 
+    @field_validator("display_name")
+    @classmethod
+    def _validate_display_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        trimmed = value.strip()
+        if len(trimmed) > 120:
+            raise ValueError("Display name must not exceed 120 characters.")
+        return trimmed
+
     @field_validator("email")
     @classmethod
-    def _validate_email(cls, value: str) -> str:
+    def _validate_email(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         normalized = value.strip().lower()
         if not _EMAIL_RE.match(normalized):
             raise ValueError("Enter a valid email address.")
@@ -99,21 +138,17 @@ class RegisterRequest(BaseModel):
             raise ValueError("Password must not exceed 72 UTF-8 bytes.")
         return value
 
-    @field_validator("is_age_verified")
-    @classmethod
-    def _require_18_plus(cls, value: bool) -> bool:
-        if value is not True:
+    @model_validator(mode="after")
+    def _validate_confirmations(self) -> "RegisterRequest":
+        if self.confirm_password is not None and self.confirm_password != self.password:
+            raise ValueError("Passwords do not match.")
+        if self.is_adult_confirmed is not True or self.is_age_verified is False:
             raise ValueError("You must confirm you are at least 18 years old.")
-        return value
-
-    @field_validator("accepted_terms")
-    @classmethod
-    def _require_terms(cls, value: bool) -> bool:
-        if value is not True:
+        if self.accepted_terms is not True:
             raise ValueError(
                 "You must accept the Terms of Service and Responsible Gaming policy."
             )
-        return value
+        return self
 
 
 class LoginRequest(BaseModel):
@@ -125,6 +160,30 @@ class LoginRequest(BaseModel):
     identifier: str = Field(min_length=1, max_length=255)
     password: str = Field(min_length=1, max_length=72)
     remember_me: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_identifier_source(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        raw_identifier = data.get("identifier")
+        raw_phone = data.get("phone")
+        if (
+            raw_identifier is None
+            or (isinstance(raw_identifier, str) and not raw_identifier.strip())
+        ) and isinstance(raw_phone, str) and raw_phone.strip():
+            updated = dict(data)
+            updated["identifier"] = raw_phone.strip()
+            return updated
+        return data
+
+    @field_validator("identifier")
+    @classmethod
+    def _strip_identifier(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Identifier cannot be blank.")
+        return trimmed
 
 
 class RefreshRequest(BaseModel):
