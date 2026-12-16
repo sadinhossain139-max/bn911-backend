@@ -1,20 +1,34 @@
 from __future__ import annotations
 
+from datetime import date
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_redis
 from app.core.database import get_db
+from app.core.redis import RedisClient
 from app.models import TransactionType, User
 from app.schemas.auth import UserProfileResponse
 from app.schemas.profile import (
     BetHistoryResponse,
+    ChangeLoginPasswordRequest,
+    ChangeLoginPasswordResponse,
+    PersonalReportResponse,
     SetWithdrawPasswordRequest,
     SetWithdrawPasswordResponse,
     UpdateProfileRequest,
+    VerificationConfirmRequest,
+    VerificationSendRequest,
+    VerificationSendResponse,
 )
 from app.services.profile_service import (
+    change_login_password,
+    confirm_verification_code,
     get_bet_history,
+    get_personal_report,
+    send_verification_code,
     set_withdraw_password,
     update_my_profile,
 )
@@ -52,6 +66,70 @@ async def upsert_withdraw_password(
     db: AsyncSession = Depends(get_db),
 ) -> SetWithdrawPasswordResponse:
     return await set_withdraw_password(db, current_user, payload)
+
+
+@router.post(
+    "/change-password",
+    response_model=ChangeLoginPasswordResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def update_login_password(
+    payload: ChangeLoginPasswordRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ChangeLoginPasswordResponse:
+    return await change_login_password(db, current_user, payload)
+
+
+@router.post(
+    "/verification/send",
+    response_model=VerificationSendResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def request_verification_code(
+    payload: VerificationSendRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    redis: RedisClient = Depends(get_redis),
+) -> VerificationSendResponse:
+    return await send_verification_code(db, redis, current_user, payload)
+
+
+@router.post(
+    "/verification/confirm",
+    response_model=UserProfileResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def verify_contact_code(
+    payload: VerificationConfirmRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    redis: RedisClient = Depends(get_redis),
+) -> UserProfileResponse:
+    return await confirm_verification_code(db, redis, current_user, payload)
+
+
+@router.get(
+    "/personal-report",
+    response_model=PersonalReportResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def read_personal_report(
+    range_key: Literal["today", "yesterday", "7d", "custom"] = Query(
+        default="today", alias="range"
+    ),
+    start_date: date | None = Query(default=None, alias="startDate"),
+    end_date: date | None = Query(default=None, alias="endDate"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> PersonalReportResponse:
+    return await get_personal_report(
+        db,
+        current_user.id,
+        range_key=range_key,
+        start_date=start_date,
+        end_date=end_date,
+    )
 
 
 @router.get(

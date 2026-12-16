@@ -113,7 +113,7 @@ async def test_3_deposit_enforces_min_daily_limit_and_self_exclusion(
 
     too_small = await client.post(
         "/api/v1/wallet/deposit",
-        json={"amountBDT": "100", "method": "nagad", "accountRef": "01811223344"},
+        json={"amountBDT": "50", "method": "nagad", "accountRef": "01811223344"},
         headers=headers,
     )
     assert too_small.status_code == 422

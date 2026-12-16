@@ -1,21 +1,24 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     Enum as SAEnum,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
     Text,
     UniqueConstraint,
+    desc,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -152,3 +155,86 @@ class VipTierConfig(Base):
     )
     birthday_gift_bdt: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     perks: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+
+
+class DailyCheckIn(Base):
+    __tablename__ = "daily_checkins"
+    __table_args__ = (
+        UniqueConstraint("user_id", "checkin_date", name="uq_daily_checkins_user_date"),
+        Index("ix_daily_checkins_user_date_desc", "user_id", desc("checkin_date")),
+        CheckConstraint("streak_day >= 1 AND streak_day <= 7", name="ck_daily_checkins_streak_range"),
+        CheckConstraint("reward_bdt >= 0", name="ck_daily_checkins_reward_non_negative"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    checkin_date: Mapped[date] = mapped_column(Date, nullable=False)
+    streak_day: Mapped[int] = mapped_column(Integer, nullable=False)
+    reward_bdt: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    deposit_bdt_at_claim: Mapped[Decimal] = mapped_column(
+        Numeric(14, 2), nullable=False, default=Decimal("0.00"), server_default="0.00"
+    )
+    wager_bdt_at_claim: Mapped[Decimal] = mapped_column(
+        Numeric(14, 2), nullable=False, default=Decimal("0.00"), server_default="0.00"
+    )
+    transaction_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("transactions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    user: Mapped[User] = relationship("User")
+
+
+class RebateClaim(Base):
+    __tablename__ = "rebate_claims"
+    __table_args__ = (
+        Index("ix_rebate_claims_user_date", "user_id", desc("rebate_date")),
+        CheckConstraint("total_bdt >= 0", name="ck_rebate_claims_total_non_negative"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    rebate_date: Mapped[date] = mapped_column(Date, nullable=False)
+    slot_bdt: Mapped[Decimal] = mapped_column(
+        Numeric(14, 2), nullable=False, default=Decimal("0.00"), server_default="0.00"
+    )
+    live_bdt: Mapped[Decimal] = mapped_column(
+        Numeric(14, 2), nullable=False, default=Decimal("0.00"), server_default="0.00"
+    )
+    sports_bdt: Mapped[Decimal] = mapped_column(
+        Numeric(14, 2), nullable=False, default=Decimal("0.00"), server_default="0.00"
+    )
+    poker_bdt: Mapped[Decimal] = mapped_column(
+        Numeric(14, 2), nullable=False, default=Decimal("0.00"), server_default="0.00"
+    )
+    fish_bdt: Mapped[Decimal] = mapped_column(
+        Numeric(14, 2), nullable=False, default=Decimal("0.00"), server_default="0.00"
+    )
+    total_bdt: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    transaction_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("transactions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    user: Mapped[User] = relationship("User")
+

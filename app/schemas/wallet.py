@@ -99,13 +99,14 @@ class DepositRequest(BaseModel):
     account_ref: str | None = Field(default=None, alias="accountRef")
     sender_account: str | None = Field(default=None, alias="senderAccount")
     trx_id: str | None = Field(default=None, alias="trxId")
+    promotion_id: str | None = Field(default=None, alias="promotionId")
 
     @field_validator("amount_bdt")
     @classmethod
     def _check_amount(cls, value: Decimal) -> Decimal:
         return _validate_bdt_decimal(
             value,
-            min_value=Decimal("200.00"),
+            min_value=Decimal("100.00"),
             max_value=Decimal("100000.00"),
             label="Deposit amount",
         )
@@ -116,6 +117,14 @@ class DepositRequest(BaseModel):
         if value is not None and value not in ALLOWED_PLAYER_PAYMENT_METHODS:
             raise ValueError("Only bKash and Nagad are supported.")
         return value
+
+    @field_validator("promotion_id", mode="before")
+    @classmethod
+    def _clean_promotion_id(cls, value: object) -> str | None:
+        if isinstance(value, str):
+            trimmed = value.strip()
+            return trimmed if trimmed else None
+        return None
 
     @model_validator(mode="after")
     def _validate_sender_and_channel(self) -> "DepositRequest":
@@ -149,7 +158,8 @@ class WithdrawRequest(BaseModel):
 
     amount_bdt: Decimal = Field(alias="amountBDT")
     method: PaymentMethod
-    account_ref: str = Field(alias="accountRef")
+    account_ref: str | None = Field(default=None, alias="accountRef")
+    ewallet_id: uuid.UUID | None = Field(default=None, alias="ewalletId")
     withdraw_password: str | None = Field(default=None, alias="withdrawPassword")
 
     @field_validator("amount_bdt")
@@ -157,7 +167,7 @@ class WithdrawRequest(BaseModel):
     def _check_amount(cls, value: Decimal) -> Decimal:
         return _validate_bdt_decimal(
             value,
-            min_value=Decimal("500.00"),
+            min_value=Decimal("100.00"),
             max_value=Decimal("500000.00"),
             label="Withdrawal amount",
         )
@@ -169,15 +179,84 @@ class WithdrawRequest(BaseModel):
             raise ValueError("Only bKash and Nagad are supported.")
         return value
 
-    @field_validator("account_ref")
+    @field_validator("account_ref", mode="before")
     @classmethod
-    def _check_account_ref(cls, value: str) -> str:
-        trimmed = value.strip()
-        if len(trimmed) < 4 or len(trimmed) > 80:
+    def _clean_account_ref(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            trimmed = value.strip()
+            return trimmed if trimmed else None
+        raise ValueError("Invalid account reference.")
+
+    @model_validator(mode="after")
+    def _check_destination(self) -> "WithdrawRequest":
+        if self.account_ref is not None and (
+            len(self.account_ref) < 4 or len(self.account_ref) > 80
+        ):
             raise ValueError("Account reference must be between 4 and 80 characters.")
-        return trimmed
+        if self.ewallet_id is None and not self.account_ref:
+            raise ValueError("Select a linked e-wallet or enter a bKash/Nagad number.")
+        return self
 
 
 class WalletMutationResponse(BaseModel):
     transaction: TransactionResponse
     balance: WalletBalanceResponse
+
+
+class UserEWalletResponse(BaseModel):
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        populate_by_name=True,
+    )
+
+    id: str
+    method: Literal["bkash", "nagad"]
+    account_number: str = Field(alias="accountNumber")
+    account_name: str = Field(alias="accountName")
+    is_default: bool = Field(alias="isDefault")
+    created_at: datetime = Field(alias="createdAt")
+
+
+class CreateEWalletRequest(BaseModel):
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        populate_by_name=True,
+    )
+
+    method: Literal["bkash", "nagad"]
+    account_number: str = Field(alias="accountNumber")
+    account_name: str = Field(alias="accountName", min_length=2, max_length=80)
+
+    @field_validator("account_number")
+    @classmethod
+    def _validate_mfs_number(cls, value: str) -> str:
+        from app.core.security import normalize_bd_phone
+
+        normalized = normalize_bd_phone(value)
+        return f"0{normalized[4:]}"
+
+    @field_validator("account_name")
+    @classmethod
+    def _strip_account_name(cls, value: str) -> str:
+        trimmed = value.strip()
+        if len(trimmed) < 2 or len(trimmed) > 80:
+            raise ValueError("Account holder name must be between 2 and 80 characters.")
+        return trimmed
+
+
+class EWalletListResponse(BaseModel):
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        populate_by_name=True,
+    )
+
+    max_per_method: int = Field(default=5, alias="maxPerMethod")
+    daily_withdraw_limit_count: int = Field(default=99, alias="dailyWithdrawLimitCount")
+    used_withdraw_count_today: int = Field(alias="usedWithdrawCountToday")
+    remaining_withdraw_count_today: int = Field(alias="remainingWithdrawCountToday")
+    min_withdraw_bdt: float = Field(default=100.0, alias="minWithdrawBDT")
+    max_withdraw_bdt: float = Field(default=20000.0, alias="maxWithdrawBDT")
+    items: list[UserEWalletResponse]
+

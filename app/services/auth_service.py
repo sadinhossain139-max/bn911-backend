@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from decimal import Decimal
 import secrets
-from typing import Any
+from typing import Any, Literal
 import uuid
 
 from fastapi import HTTPException, status
@@ -25,6 +25,7 @@ from app.models import (
     KycStatus,
     ResponsibleGamingSetting,
     User,
+    UserEWallet,
     VipTierConfig,
     VipTierName,
     Wallet,
@@ -171,6 +172,33 @@ async def build_user_profile(
                 ratio = min(Decimal("1"), earned / span)
                 progress_percent = int((ratio * Decimal("100")).quantize(Decimal("1")))
 
+    bound_ewallets_count = int(
+        await db.scalar(
+            select(func.count(UserEWallet.id)).where(UserEWallet.user_id == user.id)
+        )
+        or 0
+    )
+
+    security_score = 0
+    if user.withdrawer_name and user.display_name:
+        security_score += 20
+    if bound_ewallets_count > 0:
+        security_score += 20
+    if user.withdraw_password_hash:
+        security_score += 20
+    if user.phone_verified:
+        security_score += 20
+    if user.email_verified:
+        security_score += 20
+
+    security_level: Literal["Low", "Medium", "High"]
+    if security_score >= 80:
+        security_level = "High"
+    elif security_score >= 40:
+        security_level = "Medium"
+    else:
+        security_level = "Low"
+
     return UserProfileResponse(
         id=str(user.id),
         username=user.username,
@@ -186,6 +214,15 @@ async def build_user_profile(
         referral_code=user.referral_code,
         account_number=user.account_number,
         has_withdraw_password=bool(user.withdraw_password_hash),
+        withdrawer_name=user.withdrawer_name,
+        facebook_id=user.facebook_id,
+        google_account=user.google_account,
+        whatsapp_number=user.whatsapp_number,
+        phone_verified=bool(user.phone_verified),
+        email_verified=bool(user.email_verified),
+        bound_ewallets_count=bound_ewallets_count,
+        security_score=security_score,
+        security_level=security_level,
         joined_at=user.created_at,
     )
 

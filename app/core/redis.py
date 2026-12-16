@@ -32,6 +32,10 @@ class RedisKeys:
     def captcha(captcha_id: str) -> str:
         return f"bn911:captcha:{captcha_id}"
 
+    @staticmethod
+    def verification(user_id: str, channel: str) -> str:
+        return f"bn911:verify:{user_id}:{channel}"
+
 
 class _InMemoryRedisFallback:
     """

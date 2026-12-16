@@ -15,6 +15,7 @@ from app.api.v1.profile import router as profile_router
 from app.api.v1.promotions import router as promotions_router
 from app.api.v1.referral import router as referral_router
 from app.api.v1.responsible_gaming import router as rg_router
+from app.api.v1.rewards import router as rewards_router
 from app.api.v1.sessions import router as sessions_router
 from app.api.v1.support import router as support_router
 from app.api.v1.vip import router as vip_router
@@ -30,6 +31,7 @@ api_v1_router.include_router(games_router)
 api_v1_router.include_router(lobby_router)
 api_v1_router.include_router(crash_router)
 api_v1_router.include_router(promotions_router)
+api_v1_router.include_router(rewards_router)
 api_v1_router.include_router(vip_router)
 api_v1_router.include_router(kyc_router)
 api_v1_router.include_router(notifications_router)

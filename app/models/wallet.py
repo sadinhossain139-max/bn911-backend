@@ -6,6 +6,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     Enum as SAEnum,
@@ -14,6 +15,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
     desc,
     func,
 )
@@ -126,3 +128,37 @@ class Transaction(Base):
     )
 
     user: Mapped[User] = relationship(back_populates="transactions")
+
+
+class UserEWallet(Base):
+    __tablename__ = "user_ewallets"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "method",
+            "account_number",
+            name="uq_user_ewallets_user_method_number",
+        ),
+        Index("ix_user_ewallets_user_method", "user_id", "method"),
+        CheckConstraint("method IN ('bkash', 'nagad')", name="ck_user_ewallets_method"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    method: Mapped[str] = mapped_column(String(16), nullable=False)
+    account_number: Mapped[str] = mapped_column(String(32), nullable=False)
+    account_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    is_default: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    user: Mapped[User] = relationship(back_populates="ewallets")

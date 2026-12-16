@@ -50,6 +50,15 @@ class UserProfileResponse(BaseModel):
     referral_code: str
     account_number: str
     has_withdraw_password: bool = False
+    withdrawer_name: str | None = None
+    facebook_id: str | None = None
+    google_account: str | None = None
+    whatsapp_number: str | None = None
+    phone_verified: bool = False
+    email_verified: bool = False
+    bound_ewallets_count: int = 0
+    security_score: int = 0
+    security_level: Literal["Low", "Medium", "High"] = "Low"
     joined_at: datetime
 
 

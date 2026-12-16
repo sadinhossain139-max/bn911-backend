@@ -32,7 +32,7 @@ from app.models.enums import (
 if TYPE_CHECKING:
     from app.models.game import GameSession
     from app.models.rewards import UserPromotion
-    from app.models.wallet import Transaction, Wallet
+    from app.models.wallet import Transaction, UserEWallet, Wallet
 
 
 def _enum_values(enum_cls: type) -> list[str]:
@@ -92,6 +92,16 @@ class User(Base):
     withdraw_password_hash: Mapped[str | None] = mapped_column(
         String(255), nullable=True
     )
+    withdrawer_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    facebook_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    google_account: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    whatsapp_number: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    phone_verified: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    email_verified: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -104,6 +114,9 @@ class User(Base):
 
     wallet: Mapped[Wallet | None] = relationship(
         back_populates="user", uselist=False, cascade="all, delete-orphan"
+    )
+    ewallets: Mapped[list[UserEWallet]] = relationship(
+        back_populates="user", cascade="all, delete-orphan"
     )
     transactions: Mapped[list[Transaction]] = relationship(
         back_populates="user", cascade="all, delete-orphan"

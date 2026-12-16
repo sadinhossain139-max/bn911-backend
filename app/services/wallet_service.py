@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 import math
 import secrets
+from typing import Literal
 import uuid
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -18,27 +20,37 @@ from app.models import (
     NotificationCategory,
     PaymentChannel,
     PaymentMethod,
+    Promotion,
     ResponsibleGamingSetting,
     Transaction,
     TransactionStatus,
     TransactionType,
     User,
+    UserEWallet,
+    UserPromotion,
+    UserPromotionStatus,
     VipTierConfig,
     Wallet,
 )
 from app.schemas.wallet import (
+    CreateEWalletRequest,
     DepositRequest,
+    EWalletListResponse,
     PaginatedTransactionsResponse,
     TransactionResponse,
+    UserEWalletResponse,
     WalletBalanceResponse,
     WalletMutationResponse,
     WithdrawRequest,
 )
 from app.services.rg_service import get_or_create_rg_settings
 
+BD_TZ = timezone(timedelta(hours=6))
 TWO_PLACES = Decimal("0.01")
 ZERO_BDT = Decimal("0.00")
 BALANCE_CACHE_TTL_SECONDS = 60
+DAILY_WITHDRAW_LIMIT_COUNT = 99
+MAX_EWALLETS_PER_METHOD = 5
 
 
 class InsufficientFundsError(HTTPException):
@@ -215,16 +227,217 @@ async def get_wallet_balance(
     return await _sync_balance_cache(redis, wallet)
 
 
+async def _attach_deposit_promo(
+    db: AsyncSession,
+    user_id: uuid.UUID,
+    promotion_id: str | None,
+    amount: Decimal,
+) -> str:
+    if not promotion_id:
+        return ""
+    promo: Promotion | None = None
+    try:
+        promo_uuid = uuid.UUID(promotion_id)
+        promo = await db.scalar(
+            select(Promotion).where(
+                Promotion.id == promo_uuid,
+                Promotion.is_active.is_(True),
+            )
+        )
+    except ValueError:
+        promo = await db.scalar(
+            select(Promotion).where(
+                Promotion.slug == promotion_id,
+                Promotion.is_active.is_(True),
+            )
+        )
+    if promo is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Selected promotion was not found or is inactive.",
+        )
+    if amount < _quantize_bdt(promo.min_deposit_bdt):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"This promotion requires at least ৳{promo.min_deposit_bdt:,.2f} deposit.",
+        )
+    existing_opt = await db.scalar(
+        select(UserPromotion.id).where(
+            UserPromotion.user_id == user_id,
+            UserPromotion.promotion_id == promo.id,
+        )
+    )
+    if existing_opt is None:
+        db.add(
+            UserPromotion(
+                id=uuid.uuid4(),
+                user_id=user_id,
+                promotion_id=promo.id,
+                status=UserPromotionStatus.OPTED_IN,
+                opted_in_at=_utc_now(),
+            )
+        )
+    return f" | [Promo: {promo.title}]"
+
+
+def _serialize_ewallet(ew: UserEWallet) -> UserEWalletResponse:
+    return UserEWalletResponse(
+        id=str(ew.id),
+        method="bkash" if ew.method == "bkash" else "nagad",
+        accountNumber=ew.account_number,
+        accountName=ew.account_name,
+        isDefault=bool(ew.is_default),
+        createdAt=_ensure_utc(ew.created_at),
+    )
+
+
+async def _count_today_withdrawals(db: AsyncSession, user_id: uuid.UUID) -> int:
+    today_bd = datetime.now(BD_TZ).date()
+    start_bd_utc = datetime(
+        today_bd.year, today_bd.month, today_bd.day, tzinfo=BD_TZ
+    ).astimezone(timezone.utc)
+    sql_floor = start_bd_utc - timedelta(days=1)
+    rows = (
+        await db.execute(
+            select(Transaction.created_at).where(
+                Transaction.user_id == user_id,
+                Transaction.type == TransactionType.WITHDRAW,
+                Transaction.status != TransactionStatus.FAILED,
+                Transaction.created_at >= sql_floor,
+            )
+        )
+    ).scalars().all()
+    return sum(
+        1 for ts in rows if _ensure_utc(ts).astimezone(BD_TZ).date() == today_bd
+    )
+
+
+async def list_user_ewallets(
+    db: AsyncSession,
+    user_id: uuid.UUID,
+) -> EWalletListResponse:
+    rows = (
+        await db.execute(
+            select(UserEWallet)
+            .where(UserEWallet.user_id == user_id)
+            .order_by(UserEWallet.is_default.desc(), UserEWallet.created_at.desc())
+        )
+    ).scalars().all()
+    used_today = await _count_today_withdrawals(db, user_id)
+    remaining_today = max(0, DAILY_WITHDRAW_LIMIT_COUNT - used_today)
+    return EWalletListResponse(
+        maxPerMethod=MAX_EWALLETS_PER_METHOD,
+        dailyWithdrawLimitCount=DAILY_WITHDRAW_LIMIT_COUNT,
+        usedWithdrawCountToday=used_today,
+        remainingWithdrawCountToday=remaining_today,
+        minWithdrawBDT=100.0,
+        maxWithdrawBDT=20000.0,
+        items=[_serialize_ewallet(item) for item in rows],
+    )
+
+
+async def create_user_ewallet(
+    db: AsyncSession,
+    user_id: uuid.UUID,
+    payload: CreateEWalletRequest,
+) -> UserEWalletResponse:
+    dup = await db.scalar(
+        select(UserEWallet.id).where(
+            UserEWallet.user_id == user_id,
+            UserEWallet.method == payload.method,
+            UserEWallet.account_number == payload.account_number,
+        )
+    )
+    if dup is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="এই ই-ওয়ালেট নম্বরটি ইতিমধ্যে লিংক করা আছে।",
+        )
+
+    existing_method_count = int(
+        await db.scalar(
+            select(func.count(UserEWallet.id)).where(
+                UserEWallet.user_id == user_id,
+                UserEWallet.method == payload.method,
+            )
+        )
+        or 0
+    )
+    if existing_method_count >= MAX_EWALLETS_PER_METHOD:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"প্রতিটি মেথডে সর্বোচ্চ {MAX_EWALLETS_PER_METHOD}টি ওয়ালেট লিংক করা যাবে।",
+        )
+
+    ew = UserEWallet(
+        id=uuid.uuid4(),
+        user_id=user_id,
+        method=payload.method,
+        account_number=payload.account_number,
+        account_name=payload.account_name,
+        is_default=(existing_method_count == 0),
+        created_at=_utc_now(),
+    )
+    db.add(ew)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="এই ই-ওয়ালেট নম্বরটি ইতিমধ্যে লিংক করা আছে।",
+        ) from exc
+    await db.refresh(ew)
+    return _serialize_ewallet(ew)
+
+
+async def delete_user_ewallet(
+    db: AsyncSession,
+    user_id: uuid.UUID,
+    ewallet_id: uuid.UUID,
+) -> dict[str, bool]:
+    ew = await db.scalar(
+        select(UserEWallet).where(
+            UserEWallet.id == ewallet_id,
+            UserEWallet.user_id == user_id,
+        )
+    )
+    if ew is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Linked e-wallet not found.",
+        )
+    was_default = ew.is_default
+    method = ew.method
+    await db.delete(ew)
+    await db.commit()
+
+    if was_default:
+        next_ew = await db.scalar(
+            select(UserEWallet)
+            .where(UserEWallet.user_id == user_id, UserEWallet.method == method)
+            .order_by(UserEWallet.created_at.asc())
+        )
+        if next_ew is not None:
+            next_ew.is_default = True
+            await db.commit()
+
+    return {"deleted": True}
+
+
 async def get_paginated_transactions(
     db: AsyncSession,
     user_id: uuid.UUID,
     *,
     tx_type: TransactionType | None = None,
     tx_status: TransactionStatus | None = None,
+    date_range: Literal["today", "yesterday", "7d", "30d", "all"] | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
     page: int = 1,
     page_size: int = 10,
 ) -> PaginatedTransactionsResponse:
-    """Return indexed, paginated BDT transactions ordered by created_at DESC."""
+    """Return indexed, paginated BDT transactions ordered by created_at DESC with optional BD date window."""
     safe_page = max(1, page)
     safe_page_size = max(1, min(100, page_size))
 
@@ -234,22 +447,76 @@ async def get_paginated_transactions(
     if tx_status is not None:
         conditions.append(Transaction.status == tx_status)
 
-    total = int(
-        await db.scalar(select(func.count(Transaction.id)).where(*conditions)) or 0
-    )
-    total_pages = max(1, math.ceil(total / safe_page_size))
-    clamped_page = min(safe_page, total_pages)
-    offset = (clamped_page - 1) * safe_page_size
+    bd_start: date | None = None
+    bd_end: date | None = None
+    today_bd = datetime.now(BD_TZ).date()
 
-    rows = (
-        await db.execute(
-            select(Transaction)
-            .where(*conditions)
-            .order_by(Transaction.created_at.desc(), Transaction.id.desc())
-            .offset(offset)
-            .limit(safe_page_size)
+    if start_date is not None or end_date is not None:
+        bd_start = start_date or end_date
+        bd_end = end_date or start_date
+        if bd_start is not None and bd_end is not None and bd_end < bd_start:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="endDate must be on or after startDate.",
+            )
+    elif date_range and date_range != "all":
+        if date_range == "today":
+            bd_start, bd_end = today_bd, today_bd
+        elif date_range == "yesterday":
+            yday = today_bd - timedelta(days=1)
+            bd_start, bd_end = yday, yday
+        elif date_range == "7d":
+            bd_start, bd_end = today_bd - timedelta(days=6), today_bd
+        elif date_range == "30d":
+            bd_start, bd_end = today_bd - timedelta(days=29), today_bd
+
+    if bd_start is not None and bd_end is not None:
+        start_utc = datetime(
+            bd_start.year, bd_start.month, bd_start.day, tzinfo=BD_TZ
+        ).astimezone(timezone.utc)
+        end_utc = datetime(
+            bd_end.year, bd_end.month, bd_end.day, tzinfo=BD_TZ
+        ).astimezone(timezone.utc) + timedelta(days=1)
+
+        all_candidates = (
+            await db.execute(
+                select(Transaction)
+                .where(
+                    *conditions,
+                    Transaction.created_at >= start_utc - timedelta(days=1),
+                    Transaction.created_at <= end_utc + timedelta(days=1),
+                )
+                .order_by(Transaction.created_at.desc(), Transaction.id.desc())
+            )
+        ).scalars().all()
+
+        filtered_rows = [
+            tx
+            for tx in all_candidates
+            if bd_start <= _ensure_utc(tx.created_at).astimezone(BD_TZ).date() <= bd_end
+        ]
+        total = len(filtered_rows)
+        total_pages = max(1, math.ceil(total / safe_page_size))
+        clamped_page = min(safe_page, total_pages)
+        offset = (clamped_page - 1) * safe_page_size
+        rows = filtered_rows[offset : offset + safe_page_size]
+    else:
+        total = int(
+            await db.scalar(select(func.count(Transaction.id)).where(*conditions)) or 0
         )
-    ).scalars().all()
+        total_pages = max(1, math.ceil(total / safe_page_size))
+        clamped_page = min(safe_page, total_pages)
+        offset = (clamped_page - 1) * safe_page_size
+
+        rows = (
+            await db.execute(
+                select(Transaction)
+                .where(*conditions)
+                .order_by(Transaction.created_at.desc(), Transaction.id.desc())
+                .offset(offset)
+                .limit(safe_page_size)
+            )
+        ).scalars().all()
 
     return PaginatedTransactionsResponse(
         items=[_serialize_transaction(tx) for tx in rows],
@@ -311,6 +578,7 @@ async def create_deposit(
             )
 
     effective_sender = payload.sender_account or payload.account_ref or ""
+    promo_suffix = await _attach_deposit_promo(db, user_id, payload.promotion_id, amount)
     is_manual_flow = (
         (payload.channel_id is not None)
         or (payload.trx_id is not None)
@@ -356,7 +624,7 @@ async def create_deposit(
                     ),
                 )
             effective_method = PaymentMethod(channel.method)
-            note = f"{channel.label} ({channel.account_number}) | TrxID: {payload.trx_id}"
+            note = f"{channel.label} ({channel.account_number}) | TrxID: {payload.trx_id}{promo_suffix}"
         else:
             if payload.method is None:
                 raise HTTPException(
@@ -366,7 +634,7 @@ async def create_deposit(
             effective_method = payload.method
             note = (
                 f"{effective_method.value.upper()} deposit ({effective_sender}) "
-                f"| TrxID: {payload.trx_id}"
+                f"| TrxID: {payload.trx_id}{promo_suffix}"
             )
 
         dup_trx = await db.scalar(
@@ -440,7 +708,7 @@ async def create_deposit(
         reference=_generate_reference("DEP"),
         idempotency_key=clean_key,
         sender_account=effective_sender,
-        note=f"{payload.method.value.upper()} deposit ({effective_sender})",
+        note=f"{payload.method.value.upper()} deposit ({effective_sender}){promo_suffix}",
         created_at=now,
     )
     db.add(tx)
@@ -495,6 +763,35 @@ async def create_withdraw(
             detail="Incorrect withdrawal password.",
         )
 
+    used_today = await _count_today_withdrawals(db, user_id)
+    if used_today >= DAILY_WITHDRAW_LIMIT_COUNT:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Daily withdrawal limit ({DAILY_WITHDRAW_LIMIT_COUNT} times) reached.",
+        )
+
+    resolved_account = payload.account_ref or ""
+    note = f"{payload.method.value.upper()} withdrawal to {resolved_account}"
+    if payload.ewallet_id is not None:
+        ew = await db.scalar(
+            select(UserEWallet).where(
+                UserEWallet.id == payload.ewallet_id,
+                UserEWallet.user_id == user_id,
+            )
+        )
+        if ew is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Linked e-wallet not found.",
+            )
+        if ew.method != payload.method.value:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Selected e-wallet method does not match withdrawal method.",
+            )
+        resolved_account = ew.account_number
+        note = f"{payload.method.value.upper()} withdrawal to {ew.account_name} ({resolved_account})"
+
     wallet = await _lock_wallet(db, user_id)
     before = _quantize_bdt(wallet.available_bdt)
     if before < amount:
@@ -516,8 +813,8 @@ async def create_withdraw(
         status=TransactionStatus.PENDING,
         reference=_generate_reference("WDR"),
         idempotency_key=clean_key,
-        sender_account=payload.account_ref,
-        note=f"{payload.method.value.upper()} withdrawal to {payload.account_ref}",
+        sender_account=resolved_account,
+        note=note,
         created_at=now,
     )
     db.add(tx)

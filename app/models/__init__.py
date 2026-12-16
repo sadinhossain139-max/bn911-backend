@@ -15,17 +15,24 @@ from app.models.enums import (
     Volatility,
 )
 from app.models.game import CrashRound, Game, GameSession
-from app.models.rewards import Promotion, UserPromotion, VipTierConfig
+from app.models.rewards import (
+    DailyCheckIn,
+    Promotion,
+    RebateClaim,
+    UserPromotion,
+    VipTierConfig,
+)
 from app.models.user import (
     Notification,
     ResponsibleGamingSetting,
     SupportTicket,
     User,
 )
-from app.models.wallet import Transaction, Wallet
+from app.models.wallet import Transaction, UserEWallet, Wallet
 
 __all__ = [
     "CrashRound",
+    "DailyCheckIn",
     "Game",
     "GameBadge",
     "GameCategory",
@@ -39,6 +46,7 @@ __all__ = [
     "PaymentMethod",
     "Promotion",
     "PromotionCategory",
+    "RebateClaim",
     "ResponsibleGamingSetting",
     "SiteNotice",
     "SupportTicket",
@@ -47,6 +55,7 @@ __all__ = [
     "TransactionStatus",
     "TransactionType",
     "User",
+    "UserEWallet",
     "UserPromotion",
     "UserPromotionStatus",
     "VipTierConfig",
