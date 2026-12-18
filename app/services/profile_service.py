@@ -39,6 +39,8 @@ from app.schemas.profile import (
     VerificationSendResponse,
 )
 from app.services.auth_service import build_user_profile
+from app.services.email_service import send_otp_email
+from app.services.otp_service import issue_otp, verify_and_consume_otp
 
 BD_TZ = timezone(timedelta(hours=6))
 TWO_PLACES = Decimal("0.01")
@@ -211,11 +213,16 @@ async def send_verification_code(
     user: User,
     payload: VerificationSendRequest,
 ) -> VerificationSendResponse:
-    """Generate a 6-digit OTP stored in Redis (TTL 300s) and deliver via Internal Message."""
+    """Generate a hashed 6-digit OTP stored in Redis with cooldown, delivering email OTPs via Resend.com."""
     channel = payload.channel
     resolved_target: str
     if channel == "phone":
         raw_phone = payload.target or user.phone
+        if not raw_phone:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Please enter a valid Bangladesh mobile number first.",
+            )
         try:
             resolved_target = normalize_bd_phone(raw_phone)
         except ValueError as exc:
@@ -240,7 +247,7 @@ async def send_verification_code(
         if not raw_email or "@" not in raw_email:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="প্রথমে একটি বৈধ ইমেইল লিখুন।",
+                detail="Please enter a valid email address first.",
             )
         dup = await db.scalar(
             select(User.id).where(
@@ -255,35 +262,75 @@ async def send_verification_code(
             )
         resolved_target = raw_email
 
-    code = f"{secrets.randbelow(900000) + 100000}"
-    await redis.set_json(
-        RedisKeys.verification(str(user.id), channel),
-        {"code": code, "target": resolved_target},
-        ttl_seconds=VERIFY_CODE_TTL_SECONDS,
+    otp_key = RedisKeys.verification(str(user.id), channel)
+    cooldown_key = RedisKeys.verification_cooldown(str(user.id), channel)
+    code, ttl_seconds, cooldown_seconds = await issue_otp(
+        redis,
+        otp_key=otp_key,
+        cooldown_key=cooldown_key,
+        extra_payload={"target": resolved_target},
     )
-
-    now = datetime.now(timezone.utc)
-    label_bn = "মোবাইল" if channel == "phone" else "ইমেইল"
-    notification = Notification(
-        id=uuid.uuid4(),
-        user_id=user.id,
-        title=f"BN911 {label_bn} ভেরিফিকেশন কোড",
-        message=f"আপনার {label_bn} ভেরিফিকেশন OTP কোড: {code} (৫ মিনিট পর্যন্ত কার্যকর)।",
-        category=NotificationCategory.SYSTEM,
-        is_read=False,
-        created_at=now,
-    )
-    db.add(notification)
-    await db.commit()
 
     settings = get_settings()
-    dev_code = code if settings.app_env != "production" else None
     masked = _mask_target(channel, resolved_target)
+    delivered_via: Literal["resend", "internal"] = "internal"
+
+    if channel == "email":
+        try:
+            sent_via_resend = await send_otp_email(
+                resolved_target,
+                code,
+                purpose="email_verify",
+                expires_minutes=max(1, ttl_seconds // 60),
+            )
+        except HTTPException:
+            await redis.delete(otp_key, cooldown_key)
+            raise
+
+        if sent_via_resend:
+            delivered_via = "resend"
+            message = f"A 6-digit verification code has been emailed to {masked}."
+            dev_code = None
+        else:
+            now = datetime.now(timezone.utc)
+            db.add(
+                Notification(
+                    id=uuid.uuid4(),
+                    user_id=user.id,
+                    title="BN911 Email Verification Code",
+                    message=f"Your email verification OTP code is: {code} (valid for {max(1, ttl_seconds // 60)} minutes).",
+                    category=NotificationCategory.SYSTEM,
+                    is_read=False,
+                    created_at=now,
+                )
+            )
+            await db.commit()
+            message = f"Verification code prepared for {masked}."
+            dev_code = code if settings.app_env != "production" else None
+    else:
+        now = datetime.now(timezone.utc)
+        db.add(
+            Notification(
+                id=uuid.uuid4(),
+                user_id=user.id,
+                title="BN911 Mobile Verification Code",
+                message=f"Your mobile verification OTP code is: {code} (valid for {max(1, ttl_seconds // 60)} minutes).",
+                category=NotificationCategory.SYSTEM,
+                is_read=False,
+                created_at=now,
+            )
+        )
+        await db.commit()
+        message = f"Mobile verification code ({masked}) sent to your Internal Messages."
+        dev_code = code if settings.app_env != "production" else None
+
     return VerificationSendResponse(
         channel=channel,
         targetMasked=masked,
-        expiresInSeconds=VERIFY_CODE_TTL_SECONDS,
-        message=f"{label_bn} ভেরিফিকেশন কোড ({masked}) আপনার Internal Message-এ পাঠানো হয়েছে।",
+        expiresInSeconds=ttl_seconds,
+        resendCooldownSeconds=cooldown_seconds,
+        deliveredVia=delivered_via,
+        message=message,
         devCode=dev_code,
     )
 
@@ -294,23 +341,15 @@ async def confirm_verification_code(
     user: User,
     payload: VerificationConfirmRequest,
 ) -> UserProfileResponse:
-    """Validate and consume single-use verification OTP from Redis and mark phone/email verified."""
-    key = RedisKeys.verification(str(user.id), payload.channel)
-    stored = await redis.get_json(key)
-    if not isinstance(stored, dict) or not isinstance(stored.get("code"), str):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="ভেরিফিকেশন কোডটির মেয়াদ শেষ হয়েছে অথবা পাওয়া যায়নি। নতুন কোড পাঠান।",
-        )
-
-    expected_code = stored["code"]
-    if not hmac.compare_digest(expected_code, payload.code.strip()):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="ভুল ভেরিফিকেশন কোড। অনুগ্রহ করে আবার চেষ্টা করুন।",
-        )
-
-    await redis.delete(key)
+    """Validate and consume single-use hashed verification OTP from Redis and mark phone/email verified."""
+    otp_key = RedisKeys.verification(str(user.id), payload.channel)
+    cooldown_key = RedisKeys.verification_cooldown(str(user.id), payload.channel)
+    stored = await verify_and_consume_otp(
+        redis,
+        otp_key=otp_key,
+        cooldown_key=cooldown_key,
+        submitted_code=payload.code,
+    )
 
     target = str(stored.get("target") or "").strip()
     if payload.channel == "phone":

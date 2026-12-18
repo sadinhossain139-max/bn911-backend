@@ -36,6 +36,26 @@ class RedisKeys:
     def verification(user_id: str, channel: str) -> str:
         return f"bn911:verify:{user_id}:{channel}"
 
+    @staticmethod
+    def verification_cooldown(user_id: str, channel: str) -> str:
+        return f"bn911:verify:cd:{user_id}:{channel}"
+
+    @staticmethod
+    def forgot_password_otp(user_id: str) -> str:
+        return f"bn911:pwdreset:otp:{user_id}"
+
+    @staticmethod
+    def forgot_password_cooldown(user_id: str) -> str:
+        return f"bn911:pwdreset:cd:{user_id}"
+
+    @staticmethod
+    def forgot_password_token(reset_token: str) -> str:
+        return f"bn911:pwdreset:tok:{reset_token}"
+
+    @staticmethod
+    def forgot_password_ip_rl(client_ip: str) -> str:
+        return f"bn911:pwdreset:rl:{client_ip}"
+
 
 class _InMemoryRedisFallback:
     """

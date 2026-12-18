@@ -265,7 +265,7 @@ class AdminTransactionResponse(BaseModel):
     id: str
     user_id: str = Field(alias="userId")
     username: str
-    user_phone: str = Field(alias="userPhone")
+    user_phone: str | None = Field(default=None, alias="userPhone")
     type: TransactionType
     method: PaymentMethod | None = None
     amount_bdt: float = Field(alias="amountBDT")
@@ -328,7 +328,7 @@ class AdminUserResponse(BaseModel):
     username: str
     display_name: str = Field(alias="displayName")
     email: str | None = None
-    phone: str
+    phone: str | None = None
     vip_tier: VipTierName = Field(alias="vipTier")
     kyc_status: KycStatus = Field(alias="kycStatus")
     is_admin: bool = Field(alias="isAdmin")

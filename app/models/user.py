@@ -51,7 +51,7 @@ class User(Base):
     username: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
     display_name: Mapped[str] = mapped_column(String(120), nullable=False)
     email: Mapped[str | None] = mapped_column(String(255), unique=True, nullable=True, index=True)
-    phone: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
+    phone: Mapped[str | None] = mapped_column(String(32), unique=True, nullable=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     vip_tier: Mapped[VipTierName] = mapped_column(
         SAEnum(VipTierName, name="vip_tier_enum", values_callable=_enum_values),
@@ -95,6 +95,7 @@ class User(Base):
     withdrawer_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
     facebook_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
     google_account: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    google_sub: Mapped[str | None] = mapped_column(String(128), unique=True, nullable=True, index=True)
     whatsapp_number: Mapped[str | None] = mapped_column(String(32), nullable=True)
     phone_verified: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"

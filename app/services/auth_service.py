@@ -23,6 +23,8 @@ from app.core.security import (
 )
 from app.models import (
     KycStatus,
+    Notification,
+    NotificationCategory,
     ResponsibleGamingSetting,
     User,
     UserEWallet,
@@ -30,14 +32,32 @@ from app.models import (
     VipTierName,
     Wallet,
 )
-from app.schemas.auth import AuthResponse, LoginRequest, RegisterRequest, UserProfileResponse
+from app.schemas.auth import (
+    AuthResponse,
+    ForgotPasswordResetRequest,
+    ForgotPasswordResetResponse,
+    ForgotPasswordSendRequest,
+    ForgotPasswordSendResponse,
+    ForgotPasswordVerifyRequest,
+    ForgotPasswordVerifyResponse,
+    GoogleAuthRequest,
+    LoginRequest,
+    RegisterRequest,
+    UserProfileResponse,
+)
 from app.services.captcha_service import (
     CAPTCHA_ERROR_MESSAGE_BN,
     verify_and_consume_captcha,
 )
+from app.services.email_service import send_otp_email
+from app.services.google_auth_service import verify_google_id_token
+from app.services.otp_service import issue_otp, verify_and_consume_otp
 
 LOGIN_MAX_ATTEMPTS = 10
 LOGIN_WINDOW_SECONDS = 15 * 60
+FORGOT_PASSWORD_IP_MAX = 10
+FORGOT_PASSWORD_IP_WINDOW_SECONDS = 15 * 60
+RESET_TOKEN_TTL_SECONDS = 600
 _REFERRAL_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
@@ -538,3 +558,346 @@ async def logout_session(
             )
         except TokenError:
             pass
+
+
+def _mask_email(email: str) -> str:
+    if "@" not in email:
+        return "***"
+    local, domain = email.split("@", 1)
+    prefix = local[:2] if len(local) >= 2 else local[:1]
+    return f"{prefix}***@{domain}"
+
+
+async def _find_user_by_identifier(db: AsyncSession, raw_identifier: str) -> User | None:
+    """Resolve a user by email, BD phone, account number, or username."""
+    identifier = raw_identifier.strip()
+    if "@" in identifier:
+        return await db.scalar(
+            select(User).where(func.lower(User.email) == identifier.lower())
+        )
+
+    normalized_phone: str | None = None
+    try:
+        normalized_phone = normalize_bd_phone(identifier)
+    except ValueError:
+        normalized_phone = None
+
+    if normalized_phone is not None:
+        local_phone = f"0{normalized_phone[4:]}"
+        user = await db.scalar(
+            select(User).where(User.phone.in_([normalized_phone, local_phone]))
+        )
+        if user is not None:
+            return user
+
+    user = await db.scalar(select(User).where(User.account_number == identifier))
+    if user is not None:
+        return user
+
+    return await db.scalar(
+        select(User).where(func.lower(User.username) == identifier.lower())
+    )
+
+
+async def forgot_password_send(
+    db: AsyncSession,
+    redis: RedisClient,
+    payload: ForgotPasswordSendRequest,
+    client_ip: str,
+) -> ForgotPasswordSendResponse:
+    """Send a 6-digit password-reset OTP to the player's email via Resend.com."""
+    ip_rl_key = RedisKeys.forgot_password_ip_rl(client_ip)
+    ip_rl_data = await redis.get_json(ip_rl_key)
+    ip_count = int(ip_rl_data.get("count", 0)) if isinstance(ip_rl_data, dict) else 0
+    if ip_count >= FORGOT_PASSWORD_IP_MAX:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many password reset requests. Please try again in 15 minutes.",
+        )
+
+    await redis.set_json(
+        ip_rl_key,
+        {"count": ip_count + 1},
+        ttl_seconds=FORGOT_PASSWORD_IP_WINDOW_SECONDS,
+    )
+
+    user = await _find_user_by_identifier(db, payload.identifier)
+    if user is None or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No active account found with that email, phone, or username.",
+        )
+
+    if not user.email or "@" not in user.email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No email address is linked to this account. Please add and verify an email in Security Center or contact 24/7 support.",
+        )
+
+    otp_key = RedisKeys.forgot_password_otp(str(user.id))
+    cooldown_key = RedisKeys.forgot_password_cooldown(str(user.id))
+    code, ttl_seconds, cooldown_seconds = await issue_otp(
+        redis,
+        otp_key=otp_key,
+        cooldown_key=cooldown_key,
+        extra_payload={"user_id": str(user.id), "email": user.email},
+    )
+
+    try:
+        sent_via_resend = await send_otp_email(
+            user.email,
+            code,
+            purpose="forgot_password",
+            expires_minutes=max(1, ttl_seconds // 60),
+        )
+    except HTTPException:
+        await redis.delete(otp_key, cooldown_key)
+        raise
+
+    settings = get_settings()
+    masked = _mask_email(user.email)
+    if sent_via_resend:
+        delivered_via: Literal["resend", "internal"] = "resend"
+        dev_code = None
+        message = f"A 6-digit password reset code has been sent to {masked}."
+    else:
+        delivered_via = "internal"
+        dev_code = code if settings.app_env != "production" else None
+        message = f"Password reset code prepared for {masked}."
+
+    return ForgotPasswordSendResponse(
+        emailMasked=masked,
+        expiresInSeconds=ttl_seconds,
+        resendCooldownSeconds=cooldown_seconds,
+        deliveredVia=delivered_via,
+        message=message,
+        devCode=dev_code,
+    )
+
+
+async def forgot_password_verify(
+    db: AsyncSession,
+    redis: RedisClient,
+    payload: ForgotPasswordVerifyRequest,
+) -> ForgotPasswordVerifyResponse:
+    """Verify the 6-digit forgot-password OTP and issue a short-lived single-use reset token."""
+    user = await _find_user_by_identifier(db, payload.identifier)
+    if user is None or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Verification code has expired or is invalid.",
+        )
+
+    otp_key = RedisKeys.forgot_password_otp(str(user.id))
+    cooldown_key = RedisKeys.forgot_password_cooldown(str(user.id))
+    await verify_and_consume_otp(
+        redis,
+        otp_key=otp_key,
+        cooldown_key=cooldown_key,
+        submitted_code=payload.code,
+    )
+
+    reset_token = secrets.token_urlsafe(32)
+    await redis.set_json(
+        RedisKeys.forgot_password_token(reset_token),
+        {"user_id": str(user.id)},
+        ttl_seconds=RESET_TOKEN_TTL_SECONDS,
+    )
+    return ForgotPasswordVerifyResponse(
+        resetToken=reset_token,
+        expiresInSeconds=RESET_TOKEN_TTL_SECONDS,
+        message="OTP verified. You may now set a new login password.",
+    )
+
+
+async def forgot_password_reset(
+    db: AsyncSession,
+    redis: RedisClient,
+    payload: ForgotPasswordResetRequest,
+) -> ForgotPasswordResetResponse:
+    """Consume a verified password-reset token and update the player's login password."""
+    token_key = RedisKeys.forgot_password_token(payload.reset_token.strip())
+    raw = await redis.get_and_delete_str(token_key)
+    if not raw:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password reset session has expired or was already used. Please request a new OTP.",
+        )
+
+    import json
+
+    try:
+        token_data = json.loads(raw)
+        user_uuid = uuid.UUID(str(token_data["user_id"]))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid password reset session.",
+        ) from exc
+
+    user = await db.scalar(select(User).where(User.id == user_uuid))
+    if user is None or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Account is inactive or unavailable.",
+        )
+
+    now = datetime.now(timezone.utc)
+    user.password_hash = hash_password(payload.new_password)
+    user.updated_at = now
+    db.add(
+        Notification(
+            id=uuid.uuid4(),
+            user_id=user.id,
+            title="Login Password Reset",
+            message="Your BN911 login password was reset via email OTP verification.",
+            category=NotificationCategory.SYSTEM,
+            is_read=False,
+            created_at=now,
+        )
+    )
+    await db.commit()
+
+    return ForgotPasswordResetResponse(
+        message="Password has been reset successfully. You can now sign in with your new password."
+    )
+
+
+async def google_login_user(
+    db: AsyncSession,
+    payload: GoogleAuthRequest,
+) -> AuthResponse:
+    """Authenticate or auto-register a player using a verified Google ID token."""
+    if not payload.is_adult_confirmed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="18+ age verification is required.",
+        )
+
+    claims = await verify_google_id_token(payload.id_token)
+    google_sub = claims["sub"]
+    email = claims["email"]
+    google_name = claims.get("name")
+
+    user = await db.scalar(select(User).where(User.google_sub == google_sub))
+    if user is None:
+        user = await db.scalar(select(User).where(func.lower(User.email) == email))
+    if user is None:
+        user = await db.scalar(
+            select(User).where(func.lower(User.google_account) == email)
+        )
+
+    now = datetime.now(timezone.utc)
+
+    if user is not None:
+        if not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Account is inactive or unavailable.",
+            )
+        updated = False
+        if user.google_sub != google_sub:
+            user.google_sub = google_sub
+            updated = True
+        if user.google_account != email:
+            user.google_account = email
+            updated = True
+        if user.email is None:
+            user.email = email
+            user.email_verified = True
+            updated = True
+        elif user.email.lower() == email and not user.email_verified:
+            user.email_verified = True
+            updated = True
+        if _matches_admin_bootstrap(email=user.email, phone=user.phone) and not user.is_admin:
+            user.is_admin = True
+            updated = True
+        if updated:
+            user.updated_at = now
+            await db.commit()
+            await db.refresh(user)
+    else:
+        new_account_number = await generate_unique_account_number(
+            db, ensure_bn_username_free=True
+        )
+        effective_username = f"BN{new_account_number}"
+        effective_display_name = (
+            google_name[:120]
+            if google_name
+            else f"Player {new_account_number[-4:]}"
+        )
+
+        referred_by_id: uuid.UUID | None = None
+        if payload.referral_code:
+            referrer_id = await db.scalar(
+                select(User.id).where(
+                    func.upper(User.referral_code) == payload.referral_code.upper(),
+                    User.is_active.is_(True),
+                )
+            )
+            if referrer_id is not None:
+                referred_by_id = referrer_id
+
+        user_id = uuid.uuid4()
+        new_referral_code = await generate_unique_referral_code(db)
+        grant_admin = _matches_admin_bootstrap(email=email, phone=None)
+
+        user = User(
+            id=user_id,
+            username=effective_username,
+            display_name=effective_display_name,
+            email=email,
+            phone=None,
+            password_hash=hash_password(secrets.token_urlsafe(32)),
+            vip_tier=VipTierName.BRONZE,
+            total_wagered_bdt=Decimal("0.00"),
+            kyc_status=KycStatus.UNVERIFIED,
+            is_age_verified=True,
+            is_active=True,
+            is_admin=grant_admin,
+            referral_code=new_referral_code,
+            referred_by_user_id=referred_by_id,
+            account_number=new_account_number,
+            withdraw_password_hash=None,
+            google_account=email,
+            google_sub=google_sub,
+            phone_verified=False,
+            email_verified=True,
+            created_at=now,
+            updated_at=now,
+        )
+        wallet = Wallet(
+            id=uuid.uuid4(),
+            user_id=user_id,
+            currency="BDT",
+            available_bdt=Decimal("0.00"),
+            bonus_bdt=Decimal("0.00"),
+            locked_bdt=Decimal("0.00"),
+            updated_at=now,
+        )
+        rg_settings = ResponsibleGamingSetting(
+            user_id=user_id,
+            daily_deposit_limit_bdt=None,
+            weekly_loss_limit_bdt=None,
+            daily_wager_limit_bdt=None,
+            pending_limit_changes=None,
+            session_reminder_minutes=60,
+            cooling_off_until=None,
+            self_excluded_until=None,
+            updated_at=now,
+        )
+        db.add_all([user, wallet, rg_settings])
+        await db.commit()
+        await db.refresh(user)
+
+    access_token, _, expires_in = create_access_token(str(user.id))
+    refresh_token, _, _ = create_refresh_token(str(user.id))
+    profile = await build_user_profile(db, user)
+
+    return AuthResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expires_in=expires_in,
+        user=profile,
+    )
+

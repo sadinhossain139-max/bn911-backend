@@ -12,6 +12,13 @@ from app.models import User
 from app.schemas.auth import (
     AuthResponse,
     CaptchaResponse,
+    ForgotPasswordResetRequest,
+    ForgotPasswordResetResponse,
+    ForgotPasswordSendRequest,
+    ForgotPasswordSendResponse,
+    ForgotPasswordVerifyRequest,
+    ForgotPasswordVerifyResponse,
+    GoogleAuthRequest,
     LoginRequest,
     LogoutRequest,
     RefreshRequest,
@@ -20,6 +27,10 @@ from app.schemas.auth import (
 )
 from app.services.auth_service import (
     build_user_profile,
+    forgot_password_reset,
+    forgot_password_send,
+    forgot_password_verify,
+    google_login_user,
     login_user,
     logout_session,
     refresh_session,
@@ -65,6 +76,55 @@ async def login(
 ) -> AuthResponse:
     client_ip = request.client.host if request.client else "unknown"
     return await login_user(db, redis, payload, client_ip)
+
+
+@router.post("/google", response_model=AuthResponse, status_code=status.HTTP_200_OK)
+async def google_login(
+    payload: GoogleAuthRequest,
+    db: AsyncSession = Depends(get_db),
+) -> AuthResponse:
+    return await google_login_user(db, payload)
+
+
+@router.post(
+    "/forgot-password/send",
+    response_model=ForgotPasswordSendResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def request_password_reset_otp(
+    payload: ForgotPasswordSendRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    redis: RedisClient = Depends(get_redis),
+) -> ForgotPasswordSendResponse:
+    client_ip = request.client.host if request.client else "unknown"
+    return await forgot_password_send(db, redis, payload, client_ip)
+
+
+@router.post(
+    "/forgot-password/verify",
+    response_model=ForgotPasswordVerifyResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def verify_password_reset_otp(
+    payload: ForgotPasswordVerifyRequest,
+    db: AsyncSession = Depends(get_db),
+    redis: RedisClient = Depends(get_redis),
+) -> ForgotPasswordVerifyResponse:
+    return await forgot_password_verify(db, redis, payload)
+
+
+@router.post(
+    "/forgot-password/reset",
+    response_model=ForgotPasswordResetResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def complete_password_reset(
+    payload: ForgotPasswordResetRequest,
+    db: AsyncSession = Depends(get_db),
+    redis: RedisClient = Depends(get_redis),
+) -> ForgotPasswordResetResponse:
+    return await forgot_password_reset(db, redis, payload)
 
 
 @router.post(

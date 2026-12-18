@@ -202,6 +202,8 @@ class VerificationSendResponse(BaseModel):
     channel: Literal["phone", "email"]
     target_masked: str = Field(alias="targetMasked")
     expires_in_seconds: int = Field(default=300, alias="expiresInSeconds")
+    resend_cooldown_seconds: int = Field(default=60, alias="resendCooldownSeconds")
+    delivered_via: Literal["resend", "internal"] = Field(default="internal", alias="deliveredVia")
     message: str
     dev_code: str | None = Field(default=None, alias="devCode")
 

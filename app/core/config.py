@@ -73,7 +73,43 @@ class Settings(BaseSettings):
     softaggregator_allowed_ips: str = ""
     softaggregator_require_hmac_header: bool = False
 
-    @field_validator("redis_url", "admin_bootstrap_email", "admin_bootstrap_phone", mode="before")
+    # Resend.com Transactional Email (OTP verification & password reset)
+    resend_api_key: str | None = Field(
+        default=None,
+        description="Resend.com API key for sending OTP emails (https://resend.com).",
+    )
+    resend_from_email: str = Field(
+        default="BN911 <no-reply@bn911.com>",
+        description="Verified sender address configured in Resend.",
+    )
+    resend_api_base_url: str = Field(
+        default="https://api.resend.com",
+        description="Resend API base URL.",
+    )
+
+    # OTP Security Policy
+    otp_ttl_seconds: int = Field(default=300, ge=60, le=1800)
+    otp_resend_cooldown_seconds: int = Field(default=60, ge=5, le=300)
+    otp_max_attempts: int = Field(default=5, ge=3, le=10)
+
+    # Google Sign-In (OAuth 2.0 Web Client ID)
+    google_client_id: str | None = Field(
+        default=None,
+        description="Google OAuth 2.0 Web Client ID used to verify Google ID tokens.",
+    )
+    google_tokeninfo_url: str = Field(
+        default="https://oauth2.googleapis.com/tokeninfo",
+        description="Google OAuth tokeninfo endpoint for ID token verification.",
+    )
+
+    @field_validator(
+        "redis_url",
+        "admin_bootstrap_email",
+        "admin_bootstrap_phone",
+        "resend_api_key",
+        "google_client_id",
+        mode="before",
+    )
     @classmethod
     def _empty_str_to_none(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():

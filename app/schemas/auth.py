@@ -40,7 +40,7 @@ class UserProfileResponse(BaseModel):
     username: str
     display_name: str
     email: str | None = None
-    phone: str
+    phone: str | None = None
     vip_tier: VipTierName
     vip_progress_percent: int = Field(ge=0, le=100)
     total_wagered_bdt: float = Field(alias="totalWageredBDT")
@@ -219,3 +219,119 @@ class AuthResponse(BaseModel):
     token_type: Literal["bearer"] = "bearer"
     expires_in: int
     user: UserProfileResponse
+
+
+class ForgotPasswordSendRequest(BaseModel):
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        populate_by_name=True,
+    )
+
+    identifier: str = Field(min_length=3, max_length=255)
+
+    @field_validator("identifier")
+    @classmethod
+    def _clean_identifier(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Please enter your email, phone, username, or account number.")
+        return trimmed
+
+
+class ForgotPasswordSendResponse(BaseModel):
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        populate_by_name=True,
+    )
+
+    email_masked: str = Field(alias="emailMasked")
+    expires_in_seconds: int = Field(default=300, alias="expiresInSeconds")
+    resend_cooldown_seconds: int = Field(default=60, alias="resendCooldownSeconds")
+    delivered_via: Literal["resend", "internal"] = Field(default="resend", alias="deliveredVia")
+    message: str
+    dev_code: str | None = Field(default=None, alias="devCode")
+
+
+class ForgotPasswordVerifyRequest(BaseModel):
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        populate_by_name=True,
+    )
+
+    identifier: str = Field(min_length=3, max_length=255)
+    code: str = Field(min_length=4, max_length=12)
+
+    @field_validator("identifier", "code")
+    @classmethod
+    def _strip_fields(cls, value: str) -> str:
+        return value.strip()
+
+
+class ForgotPasswordVerifyResponse(BaseModel):
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        populate_by_name=True,
+    )
+
+    reset_token: str = Field(alias="resetToken")
+    expires_in_seconds: int = Field(default=600, alias="expiresInSeconds")
+    message: str
+
+
+class ForgotPasswordResetRequest(BaseModel):
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        populate_by_name=True,
+    )
+
+    reset_token: str = Field(min_length=16, max_length=256)
+    new_password: str = Field(min_length=6, max_length=72)
+    confirm_password: str
+
+    @field_validator("new_password")
+    @classmethod
+    def _check_password_bytes(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Password must not exceed 72 UTF-8 bytes.")
+        return value
+
+    @model_validator(mode="after")
+    def _check_passwords_match(self) -> "ForgotPasswordResetRequest":
+        if self.new_password != self.confirm_password:
+            raise ValueError("New password and confirmation do not match.")
+        return self
+
+
+class ForgotPasswordResetResponse(BaseModel):
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        populate_by_name=True,
+    )
+
+    message: str
+
+
+class GoogleAuthRequest(BaseModel):
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        populate_by_name=True,
+    )
+
+    id_token: str = Field(min_length=20, max_length=4096)
+    referral_code: str | None = None
+    is_adult_confirmed: bool = True
+
+    @field_validator("referral_code", mode="before")
+    @classmethod
+    def _clean_ref(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("Referral code must be a string.")
+        cleaned = value.strip().upper()
+        if not cleaned:
+            return None
+        if len(cleaned) > 16:
+            raise ValueError("Referral code must not exceed 16 characters.")
+        return cleaned
+
