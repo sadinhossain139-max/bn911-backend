@@ -24,8 +24,8 @@ async def read_games(
     provider: str | None = Query(default=None),
     search: str | None = Query(default=None),
     page: int = Query(default=1, ge=1),
-    page_size: int | None = Query(default=None, ge=1, le=50),
-    page_size_camel: int | None = Query(default=None, alias="pageSize", ge=1, le=50),
+    page_size: int | None = Query(default=None, ge=1, le=100),
+    page_size_camel: int | None = Query(default=None, alias="pageSize", ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ) -> PaginatedGamesResponse:
     effective_page_size = page_size_camel or page_size or 15
